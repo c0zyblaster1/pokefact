@@ -1,6 +1,7 @@
 mod battle;
 mod graphics;
 mod modes;
+mod vs;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -567,7 +568,9 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
     let mut key = query.trim().to_lowercase();
     if !force_refresh {
         if let Some(cached) = load_cache(&key) {
-            if cached.get("evo_lines").is_some() { return Some(cached); }
+            if cached.get("evo_lines").is_some() && cached.get("hd_artwork_shiny").is_some() {
+                return Some(cached);
+            }
         }
     }
 
@@ -580,7 +583,9 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
                 key = fixed;
                 if !force_refresh {
                     if let Some(cached) = load_cache(&key) {
-                        if cached.get("evo_lines").is_some() { return Some(cached); }
+                        if cached.get("evo_lines").is_some() && cached.get("hd_artwork_shiny").is_some() {
+                            return Some(cached);
+                        }
                     }
                 }
                 ureq::get(&format!("https://pokeapi.co/api/v2/pokemon-species/{}", key)).call().ok()?
@@ -676,7 +681,16 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
     let sprites = &pokemon_resp["sprites"];
     let normal_sprite = sprites["front_default"].as_str().unwrap_or("").to_string();
     let shiny_sprite = sprites["front_shiny"].as_str().unwrap_or("").to_string();
-    let hd_artwork = sprites["other"]["official-artwork"]["front_default"].as_str().unwrap_or("").to_string();
+    let hd_artwork = sprites["other"]["official-artwork"]["front_default"]
+        .as_str()
+        .or_else(|| sprites["other"]["home"]["front_default"].as_str())
+        .unwrap_or(&normal_sprite)
+        .to_string();
+    let hd_artwork_shiny = sprites["other"]["official-artwork"]["front_shiny"]
+        .as_str()
+        .or_else(|| sprites["other"]["home"]["front_shiny"].as_str())
+        .unwrap_or(&shiny_sprite)
+        .to_string();
     let animated_sprite = sprites["versions"]["generation-v"]["black-white"]["animated"]["front_default"].as_str().unwrap_or("").to_string();
 
     let (mut pokedex_entries, mut raw_dex_short, mut seen_norm) = (Vec::new(), Vec::new(), Vec::new());
@@ -709,7 +723,11 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
     let fetched_forms: Vec<(String, String)> = thread::scope(|s| {
         let hs: Vec<_> = form_urls.into_iter().map(|(vn, vu)| s.spawn(move || {
             let vj = ureq::get(&vu).call().ok()?.into_json::<Value>().ok()?;
-            Some((vn, vj["sprites"]["front_default"].as_str()?.to_string()))
+            let sp = vj["sprites"]["other"]["official-artwork"]["front_default"]
+                .as_str()
+                .or_else(|| vj["sprites"]["front_default"].as_str())?
+                .to_string();
+            Some((vn, sp))
         })).collect();
         hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
     });
@@ -723,7 +741,9 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
         "tutor_moves": tutor_moves.into_iter().collect::<Vec<_>>(),
         "egg_moves": egg_moves.into_iter().collect::<Vec<_>>(),
         "anime_moves": bulba.anime_moves, "manga_moves": bulba.manga_moves, "anime_manga_lore": bulba.anime_manga_lore,
-        "normal_sprite": normal_sprite, "shiny_sprite": shiny_sprite, "hd_artwork": hd_artwork, "animated_sprite": animated_sprite,
+        "normal_sprite": normal_sprite, "shiny_sprite": shiny_sprite,
+        "hd_artwork": hd_artwork, "hd_artwork_shiny": hd_artwork_shiny,
+        "animated_sprite": animated_sprite,
         "lore": combined_lore, "quiz_clues": raw_dex_short, "evolution": evo_chain_str, "evo_lines": evo_lines, "alt_forms": alt_forms
     });
 
@@ -754,6 +774,7 @@ fn print_move_block(title: &str, moves: &[String], box_w: usize, accent: Rgb) {
 }
 
 pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play_audio: bool, hd_mode: bool) {
+    let _ = hd_mode;
     let name = data["name"].as_str().unwrap_or("UNKNOWN");
     let id = data["id"].as_i64().unwrap_or(0);
     let audio_handle = if play_audio { spawn_play_cry(id, name.to_string(), data["cry_url"].as_str().unwrap_or("").to_string()) } else { None };
@@ -784,13 +805,14 @@ pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play
     let banner = format!("{}{}{}", "━".repeat(left_bar), title_str, "━".repeat(right_bar));
     println!("  {}\n", banner.truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold());
 
-    if hd_mode {
-        graphics::render_hd_artwork(data);
-    } else {
+    // Always render at highest quality available for the current terminal
+    if !graphics::render_hd_artwork(data) {
         let sprite_max_w = (tw.saturating_sub(6) as u32).clamp(24, 56);
         let mut jobs = Vec::new();
-        if let Some(u) = data["normal_sprite"].as_str().filter(|s| !s.is_empty()) { jobs.push(("NORMAL".to_string(), u.to_string())); }
-        if let Some(u) = data["shiny_sprite"].as_str().filter(|s| !s.is_empty()) { jobs.push(("SHINY".to_string(), u.to_string())); }
+        let norm_u = data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("");
+        let shiny_u = data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| data["shiny_sprite"].as_str()).unwrap_or("");
+        if !norm_u.is_empty() { jobs.push(("NORMAL".to_string(), norm_u.to_string())); }
+        if !shiny_u.is_empty() { jobs.push(("SHINY".to_string(), shiny_u.to_string())); }
         if let Some(forms) = data["alt_forms"].as_object() {
             for (fnm, fu) in forms {
                 if let Some(u) = fu.as_str().filter(|s| !s.is_empty()) { jobs.push((fnm.replace('-', " ").to_uppercase(), u.to_string())); }
@@ -930,22 +952,31 @@ impl Capitalize for str {
 }
 
 fn print_help() {
-    println!("\n  {}", "pokefact - usage".bright_cyan().bold());
-    println!("  pokefact -p <name> [-a] [--hd] [--export]   Pokedex lookup (fuzzy typo matching)");
-    println!("  pokefact -i <index> [-a]                    Lookup by National Dex number");
-    println!("  pokefact --battle <p1> [p2] [--nomusic]     Animated RPG battle (omit p2 for Ranked Random!)");
-    println!("  pokefact --dispstreak                       Show current & highest Ranked win streak");
-    println!("  pokefact --history                          Show Random Opponent battle history");
-    println!("  pokefact <p1> --vs <p2>                     Auto-simulated Battle Arena");
-    println!("  pokefact --calc <p1> \"<move>\" <p2>          Lv.50 & Lv.100 damage calculator");
-    println!("  pokefact --type <t1> [t2]                   Dual-type weakness/immunity chart");
-    println!("  pokefact -p <name> --animate [--infi]       Animated sprite (10s, or --infi)");
-    println!("  pokefact --fetch [name]                     System info fetch with sprite");
-    println!("  pokefact --banner [name]                    Compact shell startup banner");
-    println!("  pokefact --daily [-a] [--hd]                Pokemon of the Day + streak");
-    println!("  pokefact --quiz [-a]                        Silhouette quiz with fuzzy matching");
-    println!("  pokefact -p <name> --export[=PATH]          Save shareable PNG card");
-    println!("  pokefact -p <name> --catch / --box          Catch into and view PC Box\n");
+    println!("\n  {}", "POKEFACT — TERMINAL POKEDEX & BATTLE ENGINE".bright_cyan().bold());
+    println!("  {}\n", "Format: pokefact [pokemon / command] [flags]  (Max quality always ON)".dimmed());
+
+    println!("  {}", "1. POKEDEX LOOKUPS".yellow().bold());
+    println!("    pokefact                            Random Pokemon (1/25 Shiny chance)");
+    println!("    pokefact <name>  |  -p <name>       Lookup by name (auto-fixes typos)");
+    println!("    pokefact -i <id>                    Lookup by National Dex # (1-1025)");
+    println!("    Flags: -a (cry)  --animate (10s)  --infi (loop)  --all (full lore)  --export  -r (refresh)");
+    println!("    {}", "Ex: pokefact gengar -a   |   pokefact charizard --animate --infi".dimmed());
+
+    println!("\n  {}", "2. FULL-POWER VS & PLAYABLE RPG BATTLES".yellow().bold());
+    println!("    pokefact <p1> --vs <p2>             Unlimited AI vs AI battle to KO + VS banner");
+    println!("    pokefact <p1> --vs <p2> --animate   15s live animated fight (add --infi to loop)");
+    println!("    pokefact --battle <p1>              Ranked Random Battle (Grandmaster Opponent)");
+    println!("    pokefact --battle <p1> <p2>         Custom 1v1 / 6v6 team battle (--nomusic to mute)");
+    println!("    pokefact --dispstreak | --history   Show Ranked win streak & random battle log");
+    println!("    {}", "Ex: pokefact charizard --vs blastoise --animate   |   pokefact --battle lucario".dimmed());
+
+    println!("\n  {}", "3. COMPETITIVE TOOLS, PC BOX & EXTRAS".yellow().bold());
+    println!("    pokefact --calc <p1> \"<move>\" <p2>  Lv.50 & Lv.100 damage & OHKO calculator");
+    println!("    pokefact --type <t1> [t2]           Dual-type weakness & immunity chart");
+    println!("    pokefact --quiz [-a]                Silhouette guessing quiz");
+    println!("    pokefact --daily [-a]               Global Pokemon of the Day + streak");
+    println!("    pokefact <name> --catch | --box     Catch into and view your PC Box");
+    println!("    pokefact --fetch [name] | --banner  System info fetch / shell startup banner\n");
 }
 
 fn main() {
@@ -962,7 +993,6 @@ fn main() {
     let force_refresh = args.iter().any(|a| a == "--refresh" || a == "-r");
     let do_catch = args.iter().any(|a| a == "--catch");
     let show_all = args.iter().any(|a| a == "--all");
-    let hd_mode = args.iter().any(|a| a == "--hd");
     let do_infi = args.iter().any(|a| a == "--infi");
     let do_animate = do_infi || args.iter().any(|a| a == "--animate");
 
@@ -995,7 +1025,7 @@ fn main() {
 
     if args.iter().any(|a| a == "--quiz" || a == "-q") { modes::run_quiz_mode(play_audio); return; }
     if args.iter().any(|a| a == "--box" || a == "-b") { modes::show_box(); return; }
-    if args.iter().any(|a| a == "--daily") { modes::run_daily_mode(play_audio, hd_mode); return; }
+    if args.iter().any(|a| a == "--daily") { modes::run_daily_mode(play_audio, true); return; }
 
     if let Some(pos) = args.iter().position(|a| a == "--calc") {
         if pos + 3 < args.len() { modes::run_calc_mode(&args[pos + 1], &args[pos + 2], &args[pos + 3]); return; }
@@ -1017,7 +1047,15 @@ fn main() {
         return;
     }
     if let Some(pos) = args.iter().position(|a| a == "--vs") {
-        if pos > 0 && pos + 1 < args.len() { modes::run_vs_mode(&args[pos - 1], &args[pos + 1], play_audio); return; }
+        if pos > 0 && pos + 1 < args.len() && !args[pos - 1].starts_with('-') && !args[pos + 1].starts_with('-') {
+            vs::run_vs_mode(&args[pos - 1], &args[pos + 1], play_audio, do_animate, do_infi);
+            return;
+        } else if pos + 2 < args.len() && !args[pos + 1].starts_with('-') && !args[pos + 2].starts_with('-') {
+            vs::run_vs_mode(&args[pos + 1], &args[pos + 2], play_audio, do_animate, do_infi);
+            return;
+        }
+        eprintln!("  {}", "Usage: pokefact <p1> --vs <p2> [--animate] [--infi] [-a]".red());
+        return;
     }
 
     let mut query_opt: Option<String> = None;
@@ -1059,7 +1097,7 @@ fn main() {
     if do_animate {
         graphics::play_animated_sprite(&data, do_infi);
     } else {
-        display_pokemon(&data, is_random && (rand_seed() % 25 == 0), if show_all { 200 } else { 25 }, play_audio, hd_mode);
+        display_pokemon(&data, is_random && (rand_seed() % 25 == 0), if show_all { 200 } else { 25 }, play_audio, true);
     }
 
     if do_export { graphics::export_pokemon_card(&data, export_dest.as_deref()); }
