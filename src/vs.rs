@@ -254,10 +254,13 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
             let (mut dmg, eff, ab) = if p1_atk { calc_dmg(&mv, &f1, &f2, crit, roll) } else { calc_dmg(&mv, &f2, &f1, crit, roll) };
 
             if let Some(ab_name) = ab {
-                let def = if p1_atk { &mut f2 } else { &mut f1 };
-                if ab_name == "Flash Fire" { def.flash_fire = true; }
-                else if ab_name == "Water Absorb" || ab_name == "Volt Absorb" { def.hp = (def.hp + def.max_hp / 4).min(def.max_hp); }
-                steps.push(VsStep { turn, p1_attacks: p1_atk, move_name: mv.name.clone(), move_type: mv.mtype, is_status: false, dmg: 0, hp1_after: f1.hp, hp2_after: f2.hp, st1: f1.status, st2: f2.status, log_text: format!("T{}: {}'s {} blocked {}!", turn, def.name, ab_name, mv.name), col: (110, 235, 255) });
+                let msg = {
+                    let def = if p1_atk { &mut f2 } else { &mut f1 };
+                    if ab_name == "Flash Fire" { def.flash_fire = true; }
+                    else if ab_name == "Water Absorb" || ab_name == "Volt Absorb" { def.hp = (def.hp + def.max_hp / 4).min(def.max_hp); }
+                    format!("T{}: {}'s {} blocked {}!", turn, def.name, ab_name, mv.name)
+                };
+                steps.push(VsStep { turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: false, dmg: 0, hp1_after: f1.hp, hp2_after: f2.hp, st1: f1.status, st2: f2.status, log_text: msg, col: (110, 235, 255) });
                 continue;
             }
 
