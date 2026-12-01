@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use colored::*;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use image::DynamicImage;
+use image::{DynamicImage, GenericImageView};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value;
 
@@ -307,7 +307,6 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
             let mv = if p1_atk { f1.moves[m_idx].clone() } else { f2.moves[m_idx].clone() };
             let r = next_rng();
 
-            // Status skip check
             let blocked_msg = {
                 let atk = if p1_atk { &mut f1 } else { &mut f2 };
                 match atk.status {
@@ -329,39 +328,40 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
                 continue;
             }
 
+            let atk_name = if p1_atk { f1.name.clone() } else { f2.name.clone() };
+            let atk_col = if p1_atk { f1.color } else { f2.color };
+
             if !mv.target_self && ((r % 100) as i32) >= mv.accuracy {
-                let an = if p1_atk { &f1.name } else { &f2.name };
-                let col = if p1_atk { f1.color } else { f2.color };
                 steps.push(VsStep {
                     turn, p1_attacks: p1_atk, move_name: mv.name.clone(), move_type: mv.mtype, is_status: true,
                     dmg: 0, hp1_after: f1.hp, hp2_after: f2.hp, st1: f1.status, st2: f2.status,
-                    log_text: format!("T{}: {} used {} — missed!", turn, an, mv.name), col,
+                    log_text: format!("T{}: {} used {} — missed!", turn, atk_name, mv.name), col: atk_col,
                 });
                 continue;
             }
 
             if mv.is_status {
-                let mut msg = format!("T{}: {} used {}!", turn, if p1_atk { &f1.name } else { &f2.name }, mv.name);
+                let mut msg = format!("T{}: {} used {}!", turn, atk_name, mv.name);
                 if mv.healing > 0 {
                     let atk = if p1_atk { &mut f1 } else { &mut f2 };
                     let h = (atk.max_hp * mv.healing / 100).max(20);
                     atk.hp = (atk.hp + h).min(atk.max_hp);
-                    msg = format!("T{}: {} used {} (+{} HP)!", turn, atk.name, mv.name, h);
+                    msg = format!("T{}: {} used {} (+{} HP)!", turn, atk_name, mv.name, h);
                 } else if !mv.stat_changes.is_empty() {
                     let tgt = if mv.target_self == p1_atk { &mut f1 } else { &mut f2 };
                     for (sn, d) in &mv.stat_changes {
                         let idx = match sn.as_str() { "attack" => Some(0), "defense" => Some(1), "special-attack" => Some(2), "special-defense" => Some(3), "speed" => Some(4), _ => None };
                         if let Some(i) = idx { tgt.stages[i] = (tgt.stages[i] + d).clamp(-6, 6); }
                     }
-                    msg = format!("T{}: {} used {} (stats shifted)!", turn, if p1_atk { &f1.name } else { &f2.name }, mv.name);
+                    msg = format!("T{}: {} used {} (stats shifted)!", turn, atk_name, mv.name);
                 } else {
                     let def = if p1_atk { &mut f2 } else { &mut f1 };
                     if def.status == VsStatus::None {
                         match mv.ailment.as_str() {
-                            "burn" => { def.status = VsStatus::Burn; msg = format!("T{}: {} burned {}!", turn, if p1_atk { &f1.name } else { &f2.name }, def.name); }
-                            "paralysis" => { def.status = VsStatus::Paralyze; msg = format!("T{}: {} paralyzed {}!", turn, if p1_atk { &f1.name } else { &f2.name }, def.name); }
-                            "sleep" => { def.status = VsStatus::Sleep(((r % 3) + 1) as u8); msg = format!("T{}: {} put {} to sleep!", turn, if p1_atk { &f1.name } else { &f2.name }, def.name); }
-                            "poison" => { def.status = VsStatus::Poison(1); msg = format!("T{}: {} poisoned {}!", turn, if p1_atk { &f1.name } else { &f2.name }, def.name); }
+                            "burn" => { def.status = VsStatus::Burn; msg = format!("T{}: {} burned {}!", turn, atk_name, def.name); }
+                            "paralysis" => { def.status = VsStatus::Paralyze; msg = format!("T{}: {} paralyzed {}!", turn, atk_name, def.name); }
+                            "sleep" => { def.status = VsStatus::Sleep(((r % 3) + 1) as u8); msg = format!("T{}: {} put {} to sleep!", turn, atk_name, def.name); }
+                            "poison" => { def.status = VsStatus::Poison(1); msg = format!("T{}: {} poisoned {}!", turn, atk_name, def.name); }
                             _ => {}
                         }
                     }
@@ -369,7 +369,7 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
                 steps.push(VsStep {
                     turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: true,
                     dmg: 0, hp1_after: f1.hp, hp2_after: f2.hp, st1: f1.status, st2: f2.status,
-                    log_text: msg, col: if p1_atk { f1.color } else { f2.color },
+                    log_text: msg, col: atk_col,
                 });
                 continue;
             }
@@ -410,17 +410,16 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
 
             let tag = if eff >= 3.9 { " [4x]" } else if eff >= 1.9 { " [2x]" } else if eff == 0.0 { " [0x]" } else if eff <= 0.51 { " [0.5x]" } else { "" };
             let ctag = if crit { " CRIT!" } else { "" };
-            let (an, dn, dhp, dmax, col) = if p1_atk { (&f1.name, &f2.name, f2.hp, f2.max_hp, f1.color) } else { (&f2.name, &f1.name, f1.hp, f1.max_hp, f2.color) };
-            let msg = format!("T{}: {} used {} ({}) -> -{} HP{}{}{} ({}: {}/{})", turn, an, mv.name, mv.mtype, dmg, ctag, tag, sturdy_note, dn, dhp, dmax);
+            let (dn, dhp, dmax) = if p1_atk { (&f2.name, f2.hp, f2.max_hp) } else { (&f1.name, f1.hp, f1.max_hp) };
+            let msg = format!("T{}: {} used {} ({}) -> -{} HP{}{}{} ({}: {}/{})", turn, atk_name, mv.name, mv.mtype, dmg, ctag, tag, sturdy_note, dn, dhp, dmax);
 
             steps.push(VsStep {
                 turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: false,
                 dmg, hp1_after: f1.hp, hp2_after: f2.hp, st1: f1.status, st2: f2.status,
-                log_text: msg, col,
+                log_text: msg, col: atk_col,
             });
         }
 
-        // End-of-turn Burn / Poison
         for f in [&mut f1, &mut f2] {
             if f.hp == 0 { continue; }
             match f.status {
@@ -449,7 +448,11 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
     (steps, f1.hp, f2.hp, winner)
 }
 
-fn fx_projectile(mtype: &str, p1_atk: bool, step: usize, w: usize) -> String {
+fn fx_projectile(mv_name: &str, mtype: &str, is_status: bool, p1_atk: bool, step: usize, w: usize) -> String {
+    if is_status {
+        let pulses = ["✦  +  ◈  +  ✦", "  +  ✦  ★  ✦  +  ", "✦ ◈ ★ ◈ ★ ◈ ✦", "  ✦   ★   ✦  "];
+        return center_str(pulses[step % pulses.len()], w);
+    }
     let sym = match mtype.to_lowercase().as_str() {
         "fire" => "▲▲***▲▲",
         "water" => "≈≈~~~≈≈",
@@ -461,7 +464,7 @@ fn fx_projectile(mtype: &str, p1_atk: bool, step: usize, w: usize) -> String {
         _ => "»»»✦»»»",
     };
     if step >= 4 {
-        return center_str(&format!("✦ ══ {} IMPACT! ══ ✦", mtype.to_uppercase()), w);
+        return center_str(&format!("✦ ══ {}! ══ ✦", mv_name.to_uppercase()), w);
     }
     let travel = w.saturating_sub(10);
     let frac = step as f32 / 3.0;
@@ -590,8 +593,8 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                 let arena_h = l1.len().max(l2.len()).max(5).min(max_sp_rows);
                 let hide1 = !st.p1_attacks && st.dmg > 0 && phase == 5;
                 let hide2 = st.p1_attacks && st.dmg > 0 && phase == 5;
-                let sh1 = if st.p1_attacks && (phase == 1 || phase == 2) { 2usize } else { 0 };
-                let sh2 = if !st.p1_attacks && (phase == 1 || phase == 2) { 2usize } else { 0 };
+                let sh1 = if st.p1_attacks && !st.is_status && (phase == 1 || phase == 2) { 2usize } else { 0 };
+                let sh2 = if !st.p1_attacks && !st.is_status && (phase == 1 || phase == 2) { 2usize } else { 0 };
 
                 let vs_w = 7usize;
                 let avail = cw.saturating_sub(*w1 + *w2 + vs_w);
@@ -619,7 +622,7 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                 }
 
                 let fx = if phase < 5 {
-                    fx_projectile(&st.move_type, st.p1_attacks, phase, cw)
+                    fx_projectile(&st.move_name, &st.move_type, st.is_status, st.p1_attacks, phase, cw)
                 } else if st.dmg > 0 {
                     center_str(&format!("✖  -{} HP!  ✖", st.dmg), cw)
                 } else {
@@ -642,7 +645,6 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
             }
         }
 
-        // Victory celebration frames before next loop or 15s end
         let win_txt = format!("★ WINNER: {} ({} turns) ★", winner, steps.last().map(|s| s.turn).unwrap_or(1));
         for v in 0..10 {
             if !infinite && start.elapsed() >= limit { break 'outer; }
@@ -723,7 +725,6 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
     }
     println!();
 
-    // Highest-quality artwork sprites with stylized VS emblem between them
     let sp_max = if tw >= 76 { ((tw.saturating_sub(24)) / 2).clamp(20, 38) as u32 } else { (tw.saturating_sub(6) as u32).clamp(24, 48) };
     let (sp1, sp2) = thread::scope(|s| {
         let u1 = d1["hd_artwork"].as_str().filter(|x| !x.is_empty()).or_else(|| d1["normal_sprite"].as_str()).unwrap_or("").to_string();
