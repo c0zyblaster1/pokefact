@@ -11,7 +11,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value;
 
 use crate::battle::{fetch_move_detail, BattleMove};
-use crate::graphics::{decode_gif_hq, print_vs_sprites, render_image_halfblock, render_sprite_lines, resize_hq};
+use crate::graphics::{decode_gif_hq, print_vs_sprites, render_image_halfblock, resize_hq};
 use crate::{
     center_str, defensive_multipliers, detect_archetype, fetch_bytes, fetch_pokemon, get_stat,
     hp_bar, pad_left, pad_right, rand_seed, signature_move_for_type, spawn_play_cry, term_width,
@@ -32,7 +32,7 @@ impl VsStatus {
 
 #[derive(Clone)]
 struct VsFighter {
-    name: String, types: Vec<String>, ability: String, color: Rgb,
+    name: String, height_m: f32, types: Vec<String>, ability: String, color: Rgb,
     hp: i32, max_hp: i32, atk: i32, def: i32, spa: i32, spd: i32, spe: i32,
     stages: [i32; 5], status: VsStatus, flash_fire: bool, moves: Vec<BattleMove>,
 }
@@ -43,14 +43,57 @@ struct VsStep {
     dmg: i32, hp1_after: i32, hp2_after: i32, st1: VsStatus, st2: VsStatus, log_text: String, col: Rgb,
 }
 
-struct VsScreenGuard;
+struct VsScreenGuard {
+    used_stty: bool,
+}
+
+impl VsScreenGuard {
+    fn enter() -> Self {
+        let mut used_stty = false;
+        if enable_raw_mode().is_err() {
+            #[cfg(unix)]
+            {
+                use std::process::{Command, Stdio};
+                used_stty = Command::new("stty")
+                    .args(["-icanon", "-echo", "min", "1", "time", "0"])
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+            }
+        }
+        let mut out = io::stdout();
+        let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J");
+        let _ = out.flush();
+        Self { used_stty }
+    }
+}
+
 impl Drop for VsScreenGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
+        if self.used_stty {
+            #[cfg(unix)]
+            {
+                use std::process::{Command, Stdio};
+                let _ = Command::new("stty")
+                    .arg("sane")
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
         let mut out = io::stdout();
         let _ = write!(out, "\x1b[?25h\x1b[?1049l");
         let _ = out.flush();
     }
+}
+
+fn visual_scale(height_m: f32) -> f32 {
+    height_m.clamp(0.15, 8.0).powf(0.38)
 }
 
 fn stage_mult(s: i32) -> f32 {
@@ -107,6 +150,7 @@ fn build_vs_movepool(data: &Value, types: &[String], phys: bool) -> Vec<BattleMo
 
 fn build_vs_fighter(data: &Value) -> VsFighter {
     let name = data["name"].as_str().unwrap_or("UNKNOWN").to_string();
+    let height_m = data["height"].as_f64().unwrap_or(1.0) as f32;
     let types: Vec<String> = data["types"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
     let ability = data["abilities"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("Inner Focus").replace(" (Hidden)", "");
     let stats: Vec<(String, i32)> = data["stats"].as_array().unwrap_or(&vec![]).iter().filter_map(|s| Some((s[0].as_str()?.to_string(), s[1].as_i64()? as i32))).collect();
@@ -114,7 +158,7 @@ fn build_vs_fighter(data: &Value) -> VsFighter {
     let (max_hp, atk, spa) = (get_stat(&stats, "HP") * 2 + 110, get_stat(&stats, "Attack") * 2 + 36, get_stat(&stats, "Sp. Atk") * 2 + 36);
     let moves = build_vs_movepool(data, &types, atk >= spa);
     VsFighter {
-        name, types, ability, color, hp: max_hp, max_hp, atk, spa,
+        name, height_m, types, ability, color, hp: max_hp, max_hp, atk, spa,
         def: get_stat(&stats, "Defense") * 2 + 36, spd: get_stat(&stats, "Sp. Def") * 2 + 36,
         spe: get_stat(&stats, "Speed") * 2 + 36, stages: [0; 5], status: VsStatus::None, flash_fire: false, moves,
     }
@@ -331,6 +375,43 @@ fn poll_exit_key(ms: u64) -> bool {
     false
 }
 
+fn bake_proportional_frames(
+    raw1: &[(DynamicImage, u64)], h1: f32,
+    raw2: &[(DynamicImage, u64)], h2: f32,
+    usable_w: usize, max_rows: usize,
+) -> (Vec<(usize, Vec<String>)>, Vec<(usize, Vec<String>)>) {
+    let max_px_h = (max_rows.max(4) * 2) as f32;
+    let (v1, v2) = (visual_scale(h1), visual_scale(h2));
+    let ref_v = v1.max(v2).max(0.95);
+    let (f1, f2) = ((v1 / ref_v).clamp(0.42, 1.0), (v2 / ref_v).clamp(0.42, 1.0));
+
+    let aspect = |r: &[(DynamicImage, u64)]| -> f32 {
+        r.first().map(|(im, _)| { let (w, h) = im.dimensions(); (w.max(1) as f32 / h.max(1) as f32).clamp(0.45, 2.2) }).unwrap_or(1.0)
+    };
+    let w1_want = (max_px_h * f1 * aspect(raw1)).max(8.0);
+    let w2_want = (max_px_h * f2 * aspect(raw2)).max(8.0);
+    let total = (w1_want + w2_want).max(1.0);
+    let uw = usable_w.max(16) as f32;
+    let (mw1, mw2) = if total <= uw {
+        (w1_want.ceil() as u32, w2_want.ceil() as u32)
+    } else {
+        let r = uw / total;
+        ((w1_want * r).floor().max(8.0) as u32, (w2_want * r).floor().max(8.0) as u32)
+    };
+    let mh1 = ((max_px_h * f1).round() as u32).clamp(6, max_rows as u32 * 2);
+    let mh2 = ((max_px_h * f2).round() as u32).clamp(6, max_rows as u32 * 2);
+
+    let bake = |raw: &[(DynamicImage, u64)], mw: u32, mh: u32| -> Vec<(usize, Vec<String>)> {
+        if raw.is_empty() { return vec![(8, vec!["[Sprite]".into()])]; }
+        let (rw, rh) = raw[0].0.dimensions();
+        let sc = (mw as f32 / rw.max(1) as f32).min(mh as f32 / rh.max(1) as f32).min(1.5);
+        let (fw, fh) = (((rw as f32 * sc).round() as u32).clamp(4, mw), ((rh as f32 * sc).round() as u32).clamp(6, mh));
+        raw.iter().map(|(im, _)| render_image_halfblock(&resize_hq(im, fw, fh), false)).collect()
+    };
+
+    (bake(raw1, mw1, mh1), bake(raw2, mw2, mh2))
+}
+
 fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, steps: &[VsStep], winner: &str, infinite: bool) {
     let load_frames = |d: &Value| -> Vec<(DynamicImage, u64)> {
         let slug: String = d["name"].as_str().unwrap_or("").to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
@@ -346,12 +427,8 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         (h1.join().unwrap_or_default(), h2.join().unwrap_or_default())
     });
 
-    let _guard = VsScreenGuard;
-    let _ = enable_raw_mode();
+    let _guard = VsScreenGuard::enter();
     let mut out = io::stdout();
-    let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J");
-    let _ = out.flush();
-
     let (start, limit, gold) = (Instant::now(), Duration::from_secs(15), (255, 215, 70));
     let mut cache_dims = (0usize, 0usize);
     let (mut sp1_frames, mut sp2_frames) = (Vec::new(), Vec::new());
@@ -366,23 +443,15 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
             if !infinite && start.elapsed() >= limit { break 'outer; }
             for phase in 0..7usize {
                 if !infinite && start.elapsed() >= limit { break 'outer; }
-                let (tw, th) = terminal_size::terminal_size().map(|(terminal_size::Width(w), terminal_size::Height(h))| (w as usize, h as usize)).unwrap_or((80, 26));
-                let box_w = tw.saturating_sub(3).clamp(32, 92);
+                let (tw, th) = crossterm::terminal::size().map(|(w, h)| (w as usize, h as usize)).unwrap_or((80, 26));
+                let box_w = if tw <= 66 { tw.saturating_sub(2).max(32) } else { tw.saturating_sub(4).clamp(58, 108) };
                 let (inner, cw) = (box_w - 2, box_w - 4);
-                let max_sp_rows = th.saturating_sub(14).clamp(5, 13);
-                let sp_w = ((cw.saturating_sub(12)) / 2).clamp(10, 26) as u32;
+                let margin = " ".repeat(if tw > box_w + 2 { (tw - box_w) / 2 } else { 1 });
+                let max_sp_rows = th.saturating_sub(14).clamp(5, 16);
 
                 if cache_dims != (tw, th) {
                     cache_dims = (tw, th);
-                    let bake = |raw: &[(DynamicImage, u64)]| -> Vec<(usize, Vec<String>)> {
-                        if raw.is_empty() { return vec![(8, vec!["[Sprite]".into()])]; }
-                        let (rw, rh) = raw[0].0.dimensions();
-                        let scale = (sp_w as f32 / rw.max(1) as f32).min((max_sp_rows * 2) as f32 / rh.max(1) as f32).min(1.0);
-                        let (fw, fh) = (((rw as f32 * scale).round() as u32).clamp(2, sp_w), ((rh as f32 * scale).round() as u32).clamp(2, (max_sp_rows * 2) as u32));
-                        raw.iter().map(|(im, _)| render_image_halfblock(&resize_hq(im, fw, fh), false)).collect()
-                    };
-                    sp1_frames = bake(&raw1);
-                    sp2_frames = bake(&raw2);
+                    (sp1_frames, sp2_frames) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, cw.saturating_sub(11), max_sp_rows);
                 }
 
                 if phase == 5 { hp1 = st.hp1_after; hp2 = st.hp2_after; st1 = st.st1; st2 = st.st2; }
@@ -391,15 +460,15 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                 let time_lbl = if infinite { "ANIMATED VS [INFINITE | Q/Ctrl+C]".into() } else { format!("ANIMATED VS [{}s LEFT | Q/Ctrl+C]", limit.saturating_sub(start.elapsed()).as_secs()) };
                 let mut buf = String::with_capacity(8192);
                 buf.push_str("\x1b[H");
-                buf.push_str(&format!(" {}\x1b[K\r\n", format!("╭{}╮", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
-                buf.push_str(&format!(" {} {} {}\x1b[K\r\n", bv, center_str(&time_lbl, cw).truecolor(gold.0, gold.1, gold.2).bold(), bv));
-                buf.push_str(&format!(" {}\x1b[K\r\n", format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
+                buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("╭{}╮", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
+                buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, center_str(&time_lbl, cw).truecolor(gold.0, gold.1, gold.2).bold(), bv));
+                buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
 
-                let hp_w = if cw >= 46 { 12 } else { 7 };
+                let hp_w = if cw >= 64 { 16 } else if cw >= 46 { 12 } else { 7 };
                 let p1_hdr = format!("{} {} {}/{}", pad_right(&format!("{}{}", f1.name, st1.tag()), 13), hp_bar(hp1, f1.max_hp, hp_w), hp1, f1.max_hp);
                 let p2_hdr = format!("{} {} {}/{}", pad_right(&format!("{}{}", f2.name, st2.tag()), 13), hp_bar(hp2, f2.max_hp, hp_w), hp2, f2.max_hp);
-                buf.push_str(&format!(" {} {}{} {}\x1b[K\r\n", bv, p1_hdr, " ".repeat(cw.saturating_sub(17 + hp_w + format!("{}/{}", hp1, f1.max_hp).len())), bv));
-                buf.push_str(&format!(" {} {}{} {}\x1b[K\r\n", bv, p2_hdr, " ".repeat(cw.saturating_sub(17 + hp_w + format!("{}/{}", hp2, f2.max_hp).len())), bv));
+                buf.push_str(&format!("{}{} {}{} {}\x1b[K\r\n", margin, bv, p1_hdr, " ".repeat(cw.saturating_sub(17 + hp_w + format!("{}/{}", hp1, f1.max_hp).len())), bv));
+                buf.push_str(&format!("{}{} {}{} {}\x1b[K\r\n", margin, bv, p2_hdr, " ".repeat(cw.saturating_sub(17 + hp_w + format!("{}/{}", hp2, f2.max_hp).len())), bv));
 
                 let ((w1, l1), (w2, l2)) = (&sp1_frames[tick % sp1_frames.len()], &sp2_frames[(tick + 1) % sp2_frames.len()]);
                 let arena_h = l1.len().max(l2.len()).max(5).min(max_sp_rows);
@@ -418,17 +487,17 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                     let s1 = if hide1 || r < t1 { " ".repeat(*w1) } else { l1[r - t1].clone() };
                     let s2 = if hide2 || r < t2 { " ".repeat(*w2) } else { l2[r - t2].clone() };
                     let mid = if r >= vs_top && r < vs_top + vs_mini.len() { vs_mini[r - vs_top].truecolor(gold.0, gold.1, gold.2).bold().to_string() } else { " ".repeat(vs_w) };
-                    buf.push_str(&format!(" {} {}{}{}{}{}{}{} {}\x1b[K\r\n", bv, " ".repeat(left_m), s1, " ".repeat(m1), mid, " ".repeat(m2), s2, " ".repeat(right_m), bv));
+                    buf.push_str(&format!("{}{} {}{}{}{}{}{}{} {}\x1b[K\r\n", margin, bv, " ".repeat(left_m), s1, " ".repeat(m1), mid, " ".repeat(m2), s2, " ".repeat(right_m), bv));
                 }
 
                 let fx = if phase < 5 { fx_projectile(&st.move_name, &st.move_type, st.is_status, st.p1_attacks, phase, cw) } else if st.dmg > 0 { center_str(&format!("✖  -{} HP!  ✖", st.dmg), cw) } else { center_str("✦ EFFECT ✦", cw) };
                 let fx_c = if phase >= 5 && st.dmg > 0 { (255, 95, 95) } else { type_rgb(&st.move_type) };
-                buf.push_str(&format!(" {} {} {}\x1b[K\r\n", bv, pad_right(&fx, cw).truecolor(fx_c.0, fx_c.1, fx_c.2).bold(), bv));
-                buf.push_str(&format!(" {}\x1b[K\r\n", format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
+                buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, pad_right(&fx, cw).truecolor(fx_c.0, fx_c.1, fx_c.2).bold(), bv));
+                buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
                 for line in wrap_text(&st.log_text, cw).into_iter().take(2) {
-                    buf.push_str(&format!(" {} {} {}\x1b[K\r\n", bv, pad_right(&line, cw).truecolor(st.col.0, st.col.1, st.col.2).bold(), bv));
+                    buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, pad_right(&line, cw).truecolor(st.col.0, st.col.1, st.col.2).bold(), bv));
                 }
-                buf.push_str(&format!(" {}\x1b[K\r\n\x1b[J", format!("╰{}╯", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
+                buf.push_str(&format!("{}{}\x1b[K\r\n\x1b[J", margin, format!("╰{}╯", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
 
                 let _ = out.write_all(buf.as_bytes());
                 let _ = out.flush();
@@ -440,8 +509,8 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         let win_txt = format!("★ WINNER: {} ({} turns) ★", winner, steps.last().map(|s| s.turn).unwrap_or(1));
         for v in 0..10 {
             if !infinite && start.elapsed() >= limit { break 'outer; }
-            let (tw, _) = terminal_size::terminal_size().map(|(terminal_size::Width(w), terminal_size::Height(h))| (w as usize, h as usize)).unwrap_or((80, 26));
-            let cw = tw.saturating_sub(7).clamp(28, 88);
+            let (tw, _) = crossterm::terminal::size().map(|(w, h)| (w as usize, h as usize)).unwrap_or((80, 26));
+            let cw = tw.saturating_sub(4).clamp(28, 96);
             let col = if v % 2 == 0 { gold } else { (90, 235, 115) };
             let _ = write!(out, "\x1b[H\r\n\r\n  {}\r\n\r\n  {}\x1b[J",
                 center_str("★ ✦ * CHAMPION VICTORY * ✦ ★", cw).truecolor(col.0, col.1, col.2).bold(),
@@ -499,7 +568,7 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
     }
 
     let tw = term_width();
-    let inner_w = tw.saturating_sub(5).clamp(30, 88);
+    let inner_w = tw.saturating_sub(5).clamp(30, 96);
     let (cw, gold) = (inner_w - 2, (255, 215, 70));
     let bv = "│".truecolor(gold.0, gold.1, gold.2);
 
@@ -509,15 +578,17 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
     }
     println!();
 
-    let sp_max = if tw >= 76 { ((tw.saturating_sub(24)) / 2).clamp(24, 44) as u32 } else { (tw.saturating_sub(6) as u32).clamp(24, 52) };
-    let (sp1, sp2) = thread::scope(|s| {
+    let (raw1, raw2) = thread::scope(|s| {
         let u1 = d1["normal_sprite"].as_str().filter(|x| !x.is_empty()).or_else(|| d1["hd_artwork"].as_str()).unwrap_or("").to_string();
         let u2 = d2["normal_sprite"].as_str().filter(|x| !x.is_empty()).or_else(|| d2["hd_artwork"].as_str()).unwrap_or("").to_string();
-        let h1 = s.spawn(move || fetch_bytes(&u1).map(|b| render_sprite_lines(&b, sp_max, false)).unwrap_or((10, vec![])));
-        let h2 = s.spawn(move || fetch_bytes(&u2).map(|b| render_sprite_lines(&b, sp_max, false)).unwrap_or((10, vec![])));
+        let h1 = s.spawn(move || fetch_bytes(&u1).map(|b| decode_gif_hq(&b, 1)).unwrap_or_default());
+        let h2 = s.spawn(move || fetch_bytes(&u2).map(|b| decode_gif_hq(&b, 1)).unwrap_or_default());
         (h1.join().unwrap(), h2.join().unwrap())
     });
-    print_vs_sprites(&format!("[P1] {}", f1.name), sp1.0, &sp1.1, f1.color, &format!("[P2] {}", f2.name), sp2.0, &sp2.1, f2.color);
+    let usable_w = if tw >= 76 { tw.saturating_sub(22) } else { tw.saturating_sub(6) };
+    let (b1, b2) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, usable_w, 16);
+    let (sp1, sp2) = (&b1[0], &b2[0]);
+    print_vs_sprites(&format!("[P1] {} ({:.1}m)", f1.name, f1.height_m), sp1.0, &sp1.1, f1.color, &format!("[P2] {} ({:.1}m)", f2.name, f2.height_m), sp2.0, &sp2.1, f2.color);
 
     let s1: Vec<(String, i32)> = d1["stats"].as_array().unwrap().iter().map(|s| (s[0].as_str().unwrap().into(), s[1].as_i64().unwrap() as i32)).collect();
     let s2: Vec<(String, i32)> = d2["stats"].as_array().unwrap().iter().map(|s| (s[0].as_str().unwrap().into(), s[1].as_i64().unwrap() as i32)).collect();
