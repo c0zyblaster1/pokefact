@@ -364,12 +364,16 @@ fn fx_projectile(mv_name: &str, mtype: &str, is_status: bool, p1_atk: bool, step
 }
 
 fn poll_exit_key(ms: u64) -> bool {
-    if event::poll(Duration::from_millis(ms)).unwrap_or(false) {
-        if let Ok(Event::Key(k)) = event::read() {
-            if k.kind == KeyEventKind::Press
-                && ((k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')))
-                    || matches!(k.code, KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc))
-            { return true; }
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(25));
+        if event::poll(rem).unwrap_or(false) {
+            if let Ok(Event::Key(k)) = event::read() {
+                if k.kind == KeyEventKind::Press
+                    && ((k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')))
+                        || matches!(k.code, KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc))
+                { return true; }
+            }
         }
     }
     false
@@ -432,7 +436,6 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
     let (start, limit, gold) = (Instant::now(), Duration::from_secs(15), (255, 215, 70));
     let mut cache_dims = (0usize, 0usize);
     let (mut sp1_frames, mut sp2_frames) = (Vec::new(), Vec::new());
-    let mut tick = 0usize;
     let vs_mini = ["█ █ ███", " █  ▀▀█", " █  ▀▀▀"];
 
     'outer: loop {
@@ -456,6 +459,7 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
 
                 if phase == 5 { hp1 = st.hp1_after; hp2 = st.hp2_after; st1 = st.st1; st2 = st.st2; }
 
+                let tick = (start.elapsed().as_millis() / 165) as usize;
                 let bv = "│".truecolor(gold.0, gold.1, gold.2).to_string();
                 let time_lbl = if infinite { "ANIMATED VS [INFINITE | Q/Ctrl+C]".into() } else { format!("ANIMATED VS [{}s LEFT | Q/Ctrl+C]", limit.saturating_sub(start.elapsed()).as_secs()) };
                 let mut buf = String::with_capacity(8192);
@@ -501,13 +505,13 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
 
                 let _ = out.write_all(buf.as_bytes());
                 let _ = out.flush();
-                tick = tick.wrapping_add(1);
-                if poll_exit_key(105) { break 'outer; }
+                let wait_ms = if phase == 4 { 300 } else if phase == 6 { 520 } else { 180 };
+                if poll_exit_key(wait_ms) { break 'outer; }
             }
         }
 
         let win_txt = format!("★ WINNER: {} ({} turns) ★", winner, steps.last().map(|s| s.turn).unwrap_or(1));
-        for v in 0..10 {
+        for v in 0..8 {
             if !infinite && start.elapsed() >= limit { break 'outer; }
             let (tw, _) = crossterm::terminal::size().map(|(w, h)| (w as usize, h as usize)).unwrap_or((80, 26));
             let cw = tw.saturating_sub(4).clamp(28, 96);
@@ -517,7 +521,7 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                 center_str(&win_txt, cw).truecolor(240, 245, 255).bold()
             );
             let _ = out.flush();
-            if poll_exit_key(180) { break 'outer; }
+            if poll_exit_key(320) { break 'outer; }
         }
     }
 }
