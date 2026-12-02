@@ -128,14 +128,26 @@ pub fn decode_gif_hq(bytes: &[u8], max_frames: usize) -> Vec<(DynamicImage, u64)
     if let Ok(decoder) = GifDecoder::new(Cursor::new(bytes)) {
         if let Ok(frames) = decoder.into_frames().collect_frames() {
             if !frames.is_empty() {
-                let step = (frames.len() / max_frames.max(1)).max(1);
-                let mut raw = Vec::new();
+                let total = frames.len();
+                let take = total.min(max_frames.max(1));
+                let delays: Vec<u64> = frames
+                    .iter()
+                    .map(|f| {
+                        let (num, den) = f.delay().numer_denom_ms();
+                        if den == 0 || num == 0 {
+                            60
+                        } else {
+                            ((num / den) as u64).clamp(30, 200)
+                        }
+                    })
+                    .collect();
+                let mut raw = Vec::with_capacity(take);
                 let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0u32, 0u32);
-                for (i, f) in frames.into_iter().enumerate() {
-                    if i % step != 0 { continue; }
-                    let (num, den) = f.delay().numer_denom_ms();
-                    let delay = if den == 0 { 70 } else { ((num / den) as u64).clamp(35, 180) };
-                    let dyn_img = DynamicImage::ImageRgba8(f.into_buffer());
+                for k in 0..take {
+                    let start_i = k * total / take;
+                    let end_i = ((k + 1) * total / take).max(start_i + 1).min(total);
+                    let dur: u64 = delays[start_i..end_i].iter().sum::<u64>().clamp(55, 280);
+                    let dyn_img = DynamicImage::ImageRgba8(frames[start_i].buffer().clone());
                     for (x, y, p) in dyn_img.pixels() {
                         if p[3] > 20 {
                             min_x = min_x.min(x);
@@ -144,8 +156,7 @@ pub fn decode_gif_hq(bytes: &[u8], max_frames: usize) -> Vec<(DynamicImage, u64)
                             max_y = max_y.max(y);
                         }
                     }
-                    raw.push((dyn_img, delay));
-                    if raw.len() >= max_frames { break; }
+                    raw.push((dyn_img, dur));
                 }
                 if !raw.is_empty() {
                     let (cx, cy, cw, ch) = if max_x >= min_x && max_y >= min_y {
@@ -160,7 +171,7 @@ pub fn decode_gif_hq(bytes: &[u8], max_frames: usize) -> Vec<(DynamicImage, u64)
         }
     }
     if let Ok(img) = image::load_from_memory(bytes) {
-        return vec![(crop_transparent(&img), 100)];
+        return vec![(crop_transparent(&img), 120)];
     }
     vec![]
 }
