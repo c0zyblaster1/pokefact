@@ -10,7 +10,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value;
 
 use crate::battle::{build_optimal_movepool, BattleMove};
-use crate::graphics::{fetch_animated_form_frames, print_vs_sprites, render_image_halfblock, resize_hq};
+use crate::graphics::{fetch_animated_form_frames, print_vs_sprites, render_image_halfblock, resize_hq, vs_emblem};
 use crate::{
     center_str, defensive_multipliers, detect_archetype, fetch_pokemon, get_stat, hp_bar, pad_left,
     pad_right, rand_seed, spawn_play_cry, term_width, type_rgb, wrap_text, Rgb,
@@ -28,18 +28,49 @@ impl VsStatus {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Weather { None, Sun(u8), Rain(u8), Sand(u8) }
+
+impl Weather {
+    fn tag(self) -> &'static str {
+        match self {
+            Weather::None => "CLEAR",
+            Weather::Sun(_) => "SUN (Fire+)",
+            Weather::Rain(_) => "RAIN (Water+)",
+            Weather::Sand(_) => "SANDSTORM",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum VsItem { None, Leftovers, SitrusBerry, LifeOrb, FocusSash }
+
+impl VsItem {
+    fn tag(self) -> &'static str {
+        match self {
+            VsItem::None => "",
+            VsItem::Leftovers => "Leftovers",
+            VsItem::SitrusBerry => "Sitrus Berry",
+            VsItem::LifeOrb => "Life Orb",
+            VsItem::FocusSash => "Focus Sash",
+        }
+    }
+}
+
 #[derive(Clone)]
 struct VsFighter {
     name: String, height_m: f32, types: Vec<String>, ability: String, color: Rgb,
     hp: i32, max_hp: i32, atk: i32, def: i32, spa: i32, spd: i32, spe: i32,
-    stages: [i32; 5], status: VsStatus, flash_fire: bool, moves: Vec<BattleMove>,
+    stages: [i32; 5], status: VsStatus, item: VsItem, flash_fire: bool,
+    outrage_lock: Option<(usize, u8)>, confused: u8, moves: Vec<BattleMove>,
 }
 
 #[derive(Clone)]
 struct VsStep {
     turn: u32, p1_attacks: bool, move_name: String, move_type: String, is_status: bool,
     dmg: i32, hp1_before: i32, hp2_before: i32, hp1_after: i32, hp2_after: i32,
-    st1: VsStatus, st2: VsStatus, log_text: String, col: Rgb,
+    st1: VsStatus, st2: VsStatus, it1: VsItem, it2: VsItem,
+    stg1: [i32; 5], stg2: [i32; 5], weather: Weather, log_text: String, col: Rgb,
 }
 
 struct VsScreenGuard { used_stty: bool }
@@ -87,7 +118,25 @@ fn stage_mult(s: i32) -> f32 {
     if c >= 0 { (2.0 + c as f32) / 2.0 } else { 2.0 / (2.0 - c as f32) }
 }
 
+fn format_stages(stages: &[i32; 5]) -> String {
+    let labels = ["ATK", "DEF", "SPA", "SPD", "SPE"];
+    let mut parts = Vec::new();
+    for (i, &s) in stages.iter().enumerate() {
+        if s > 0 { parts.push(format!("{}+{}", labels[i], s)); }
+        else if s < 0 { parts.push(format!("{}{}", labels[i], s)); }
+    }
+    parts.join(" ")
+}
+
 fn ability_is(f: &VsFighter, key: &str) -> bool { f.ability.to_lowercase().contains(key) }
+
+fn pick_optimal_item(hp_base: i32, def_base: i32, spd_base: i32, spe_base: i32) -> VsItem {
+    let bulk = hp_base + def_base + spd_base;
+    if bulk >= 290 { VsItem::Leftovers }
+    else if bulk < 215 && spe_base >= 90 { VsItem::FocusSash }
+    else if spe_base >= 100 { VsItem::LifeOrb }
+    else { VsItem::SitrusBerry }
+}
 
 fn build_vs_fighter(data: &Value) -> VsFighter {
     let name = data["name"].as_str().unwrap_or("UNKNOWN").to_string();
@@ -97,18 +146,26 @@ fn build_vs_fighter(data: &Value) -> VsFighter {
     let ability = data["abilities"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("Inner Focus").replace(" (Hidden)", "");
     let stats: Vec<(String, i32)> = data["stats"].as_array().unwrap_or(&vec![]).iter().filter_map(|s| Some((s[0].as_str()?.to_string(), s[1].as_i64()? as i32))).collect();
     let color = type_rgb(types.first().map(|s| s.as_str()).unwrap_or("cyan"));
-    let base_hp = get_stat(&stats, "HP") * 2 + 110;
-    let max_hp = if is_gmax { (base_hp as f32 * 1.35).round() as i32 } else { base_hp };
-    let (atk, spa) = (get_stat(&stats, "Attack") * 2 + 36, get_stat(&stats, "Sp. Atk") * 2 + 36);
+
+    let (hp_b, atk_b, def_b, spa_b, spd_b, spe_b) = (
+        get_stat(&stats, "HP"), get_stat(&stats, "Attack"), get_stat(&stats, "Defense"),
+        get_stat(&stats, "Sp. Atk"), get_stat(&stats, "Sp. Def"), get_stat(&stats, "Speed"),
+    );
+    let duel_hp = ((hp_b * 2 + 125) as f32 * 1.45).round() as i32;
+    let max_hp = if is_gmax { (duel_hp as f32 * 1.30).round() as i32 } else { duel_hp };
+    let (atk, spa) = (atk_b * 2 + 36, spa_b * 2 + 36);
+    let item = pick_optimal_item(hp_b, def_b, spd_b, spe_b);
     let moves = build_optimal_movepool(data, &types, atk, spa, true);
+
     VsFighter {
         name, height_m, types, ability, color, hp: max_hp, max_hp, atk, spa,
-        def: get_stat(&stats, "Defense") * 2 + 36, spd: get_stat(&stats, "Sp. Def") * 2 + 36,
-        spe: get_stat(&stats, "Speed") * 2 + 36, stages: [0; 5], status: VsStatus::None, flash_fire: false, moves,
+        def: def_b * 2 + 36, spd: spd_b * 2 + 36, spe: spe_b * 2 + 36,
+        stages: [0; 5], status: VsStatus::None, item, flash_fire: false,
+        outrage_lock: None, confused: 0, moves,
     }
 }
 
-fn calc_dmg(mv: &BattleMove, atk: &VsFighter, def: &VsFighter, crit: bool, roll: f32) -> (i32, f32, Option<&'static str>) {
+fn calc_dmg(mv: &BattleMove, atk: &VsFighter, def: &VsFighter, weather: Weather, crit: bool, roll: f32) -> (i32, f32, Option<&'static str>) {
     if mv.is_status || mv.power <= 0 { return (0, 1.0, None); }
     if mv.mtype.eq_ignore_ascii_case("Ground") && ability_is(def, "levitate") { return (0, 0.0, Some("Levitate")); }
     if mv.mtype.eq_ignore_ascii_case("Fire") && ability_is(def, "flash fire") { return (0, 0.0, Some("Flash Fire")); }
@@ -123,7 +180,7 @@ fn calc_dmg(mv: &BattleMove, atk: &VsFighter, def: &VsFighter, crit: bool, roll:
     let mut pow = mv.power as f32;
     if ability_is(atk, "technician") && mv.power <= 60 { pow *= 1.5; }
     if ability_is(atk, "tough claws") && mv.is_physical { pow *= 1.3; }
-    if ability_is(atk, "huge power") || ability_is(atk, "pure power") { if mv.is_physical { pow *= 1.8; } }
+    if (ability_is(atk, "huge power") || ability_is(atk, "pure power")) && mv.is_physical { pow *= 1.75; }
     if atk.flash_fire && mv.mtype.eq_ignore_ascii_case("Fire") { pow *= 1.5; }
     if atk.hp * 3 <= atk.max_hp
         && ((ability_is(atk, "blaze") && mv.mtype.eq_ignore_ascii_case("Fire"))
@@ -132,38 +189,59 @@ fn calc_dmg(mv: &BattleMove, atk: &VsFighter, def: &VsFighter, crit: bool, roll:
             || (ability_is(atk, "swarm") && mv.mtype.eq_ignore_ascii_case("Bug")))
     { pow *= 1.5; }
 
-    let mut off = (if mv.is_physical { atk.atk } else { atk.spa } as f32) * stage_mult(if mv.is_physical { atk.stages[0] } else { atk.stages[2] });
+    let weather_m = match weather {
+        Weather::Sun(_) if mv.mtype.eq_ignore_ascii_case("Fire") => 1.5,
+        Weather::Sun(_) if mv.mtype.eq_ignore_ascii_case("Water") => 0.5,
+        Weather::Rain(_) if mv.mtype.eq_ignore_ascii_case("Water") => 1.5,
+        Weather::Rain(_) if mv.mtype.eq_ignore_ascii_case("Fire") => 0.5,
+        _ => 1.0,
+    };
+
+    let atk_stage = if mv.is_physical { atk.stages[0] } else { atk.stages[2] };
+    let def_stage = if mv.is_physical { def.stages[1] } else { def.stages[3] };
+    let mut off = (if mv.is_physical { atk.atk } else { atk.spa } as f32) * stage_mult(if crit && atk_stage < 0 { 0 } else { atk_stage });
     if mv.is_physical && atk.status == VsStatus::Burn { off *= 0.5; }
-    let df = ((if mv.is_physical { def.def } else { def.spd } as f32) * stage_mult(if mv.is_physical { def.stages[1] } else { def.stages[3] })).max(1.0);
+    let mut df = ((if mv.is_physical { def.def } else { def.spd } as f32) * stage_mult(if crit && def_stage > 0 { 0 } else { def_stage })).max(1.0);
+    if matches!(weather, Weather::Sand(_)) && !mv.is_physical && def.types.iter().any(|t| t.eq_ignore_ascii_case("Rock")) { df *= 1.5; }
+
     let stab = if atk.types.iter().any(|t| t.eq_ignore_ascii_case(&mv.mtype)) { if ability_is(atk, "adaptability") { 2.0 } else { 1.5 } } else { 1.0 };
-    let dmg = ((((22.0 * pow * (off / df)) / 50.0) + 2.0) * stab * eff * (if crit { 1.5 } else { 1.0 }) * roll).round().max(1.0) as i32;
+    let item_m = if atk.item == VsItem::LifeOrb { 1.3 } else { 1.0 };
+    let shield_m = if def.hp == def.max_hp && (ability_is(def, "multiscale") || ability_is(def, "shadow shield")) { 0.5 } else { 1.0 };
+    let dmg = ((((22.0 * pow * (off / df)) / 50.0) + 2.0) * stab * eff * weather_m * item_m * shield_m * (if crit { 1.5 } else { 1.0 }) * roll).round().max(1.0) as i32;
     (dmg, eff, None)
 }
 
-fn best_move_index(atk: &VsFighter, def: &VsFighter) -> usize {
-    let def_threat = def.moves.iter().filter(|m| !m.is_status && m.pp > 0).map(|m| calc_dmg(m, def, atk, false, 0.95).0).max().unwrap_or(50);
+fn best_move_index(atk: &VsFighter, def: &VsFighter, weather: Weather) -> usize {
+    if let Some((locked_i, _)) = atk.outrage_lock { return locked_i; }
+    let def_threat = def.moves.iter().filter(|m| !m.is_status && m.pp > 0)
+        .map(|m| calc_dmg(m, def, atk, weather, false, 0.95).0).max().unwrap_or(55);
+    let atk_faster = eff_speed(atk) >= eff_speed(def);
     let (mut best_i, mut best_s) = (0usize, -10_000i32);
+
     for (i, mv) in atk.moves.iter().enumerate() {
         if mv.pp <= 0 { continue; }
         let mut sc = -40i32;
         if mv.is_status {
-            if mv.healing > 0 && atk.hp * 2 <= atk.max_hp && (atk.hp + atk.max_hp / 2).min(atk.max_hp) > def_threat { sc = 185; }
-            else if mv.target_self && !mv.stat_changes.is_empty() && atk.stages.iter().sum::<i32>() < 3 && atk.hp > def_threat * 2 { sc = 135; }
-            else if !mv.target_self && def.status == VsStatus::None && def.hp * 2 > def.max_hp {
+            if mv.healing > 0 && atk.hp * 100 <= atk.max_hp * 52 && (atk.hp + atk.max_hp / 2).min(atk.max_hp) > def_threat {
+                sc = 210;
+            } else if mv.target_self && !mv.stat_changes.is_empty() && atk.stages.iter().sum::<i32>() < 3 && atk.hp > (def_threat * 3 / 2) {
+                sc = 165;
+            } else if !mv.target_self && def.status == VsStatus::None && def.hp * 100 > def.max_hp * 45 {
                 sc = match mv.ailment.as_str() {
-                    "sleep" => 150, "burn" if def.atk >= def.spa => 140,
-                    "paralysis" if atk.spe < def.spe => 135, "poison" => 115, _ => -40,
+                    "sleep" => 170, "burn" if def.atk >= def.spa => 160,
+                    "paralysis" if !atk_faster => 155, "poison" => 130, _ => -40,
                 };
             }
         } else {
-            let (dmg, eff, ab) = calc_dmg(mv, atk, def, false, 0.93);
+            let (dmg, eff, ab) = calc_dmg(mv, atk, def, weather, false, 0.93);
             if ab.is_some() || eff == 0.0 { sc = -5000; }
             else {
                 sc = (dmg as f32 * (mv.accuracy as f32 / 100.0)) as i32;
-                if dmg >= def.hp { sc += 800 + mv.priority * 200; }
-                if mv.drain > 0 && atk.hp < atk.max_hp { sc += (dmg * mv.drain / 150).min(45); }
-                if mv.drain < 0 && dmg < def.hp { sc -= (dmg * (-mv.drain) / 140).min(55); }
-                if mv.priority > 0 && atk.spe < def.spe && atk.hp <= def_threat { sc += 55; }
+                if dmg >= def.hp { sc += 900 + mv.priority * 200; }
+                if mv.drain > 0 && atk.hp < atk.max_hp { sc += (dmg * mv.drain / 140).min(55); }
+                if mv.drain < 0 && dmg < def.hp { sc -= (dmg * (-mv.drain) / 120).min(60); }
+                if mv.name.eq_ignore_ascii_case("Outrage") && dmg < def.hp { sc -= 28; }
+                if mv.priority > 0 && !atk_faster && atk.hp <= def_threat { sc += 70; }
             }
         }
         if sc > best_s { best_s = sc; best_i = i; }
@@ -175,16 +253,56 @@ fn eff_speed(f: &VsFighter) -> i32 {
     ((f.spe as f32) * stage_mult(f.stages[4]) * if f.status == VsStatus::Paralyze { 0.5 } else { 1.0 }).round() as i32
 }
 
+fn apply_move_self_drops(f: &mut VsFighter, mv_name: &str) -> &'static str {
+    match mv_name.to_lowercase().as_str() {
+        "close combat" | "headlong rush" => { f.stages[1] = (f.stages[1] - 1).clamp(-6, 6); f.stages[3] = (f.stages[3] - 1).clamp(-6, 6); " [-1 Def/SpD]" }
+        "draco meteor" | "overheat" | "leaf storm" => { f.stages[2] = (f.stages[2] - 2).clamp(-6, 6); " [-2 SpA]" }
+        "superpower" => { f.stages[0] = (f.stages[0] - 1).clamp(-6, 6); f.stages[1] = (f.stages[1] - 1).clamp(-6, 6); " [-1 Atk/Def]" }
+        "v-create" => { f.stages[1] = (f.stages[1] - 1).clamp(-6, 6); f.stages[3] = (f.stages[3] - 1).clamp(-6, 6); f.stages[4] = (f.stages[4] - 1).clamp(-6, 6); " [-1 Def/SpD/Spe]" }
+        _ => "",
+    }
+}
+
 fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i32, i32, String) {
-    if ability_is(&f1, "intimidate") { f2.stages[0] = -1; }
-    if ability_is(&f2, "intimidate") { f1.stages[0] = -1; }
+    let mut weather = Weather::None;
     let mut steps = Vec::new();
+
+    for p1_entry in [true, false] {
+        let (aname, ab, acol) = if p1_entry { (f1.name.clone(), f1.ability.clone(), f1.color) } else { (f2.name.clone(), f2.ability.clone(), f2.color) };
+        let ab_low = ab.to_lowercase();
+        let entry_msg = if ab_low.contains("drought") || ab_low.contains("desolate land") {
+            weather = Weather::Sun(6);
+            Some(format!("ENTRY: {}'s {} intensified the sun! (Fire 1.5x)", aname, ab))
+        } else if ab_low.contains("drizzle") || ab_low.contains("primordial sea") {
+            weather = Weather::Rain(6);
+            Some(format!("ENTRY: {}'s {} summoned heavy rain! (Water 1.5x)", aname, ab))
+        } else if ab_low.contains("sand stream") {
+            weather = Weather::Sand(6);
+            Some(format!("ENTRY: {}'s {} whipped up a sandstorm!", aname, ab))
+        } else if ab_low.contains("intimidate") {
+            let tgt_name = {
+                let tgt = if p1_entry { &mut f2 } else { &mut f1 };
+                tgt.stages[0] = (tgt.stages[0] - 1).clamp(-6, 6);
+                tgt.name.clone()
+            };
+            Some(format!("ENTRY: {}'s Intimidate cut {}'s Attack (-1)!", aname, tgt_name))
+        } else { None };
+        if let Some(msg) = entry_msg {
+            steps.push(VsStep {
+                turn: 0, p1_attacks: p1_entry, move_name: ab, move_type: "Normal".into(), is_status: true,
+                dmg: 0, hp1_before: f1.hp, hp2_before: f2.hp, hp1_after: f1.hp, hp2_after: f2.hp,
+                st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
+                stg1: f1.stages, stg2: f2.stages, weather, log_text: msg, col: acol,
+            });
+        }
+    }
+
     let mut seed = rand_seed();
     let mut next_rng = || -> u32 { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 16 };
 
     for turn in 1..=80u32 {
         if f1.hp <= 0 || f2.hp <= 0 { break; }
-        let (m1_i, m2_i) = (best_move_index(&f1, &f2), best_move_index(&f2, &f1));
+        let (m1_i, m2_i) = (best_move_index(&f1, &f2, weather), best_move_index(&f2, &f1, weather));
         let (p1_p, p2_p) = (f1.moves[m1_i].priority, f2.moves[m2_i].priority);
         let p1_first = if p1_p != p2_p { p1_p > p2_p }
             else if eff_speed(&f1) != eff_speed(&f2) { eff_speed(&f1) > eff_speed(&f2) }
@@ -193,42 +311,65 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
         for (p1_atk, m_idx) in if p1_first { [(true, m1_i), (false, m2_i)] } else { [(false, m2_i), (true, m1_i)] } {
             if f1.hp <= 0 || f2.hp <= 0 { break; }
             let (hp1_b, hp2_b) = (f1.hp, f2.hp);
-            let mv = {
-                let atk = if p1_atk { &mut f1 } else { &mut f2 };
-                if atk.moves[m_idx].pp > 0 { atk.moves[m_idx].pp -= 1; }
-                atk.moves[m_idx].clone()
-            };
             let r = next_rng();
             let atk_name = if p1_atk { f1.name.clone() } else { f2.name.clone() };
             let atk_col = if p1_atk { f1.color } else { f2.color };
 
             let blocked_msg = {
                 let atk = if p1_atk { &mut f1 } else { &mut f2 };
-                match atk.status {
-                    VsStatus::Sleep(rem) if rem > 1 => { atk.status = VsStatus::Sleep(rem - 1); Some(format!("T{}: {} is fast asleep!", turn, atk.name)) }
-                    VsStatus::Sleep(_) => { atk.status = VsStatus::None; None }
-                    VsStatus::Paralyze if r % 4 == 0 => Some(format!("T{}: {} is paralyzed!", turn, atk.name)),
-                    _ => None,
+                if atk.confused > 0 {
+                    atk.confused -= 1;
+                    if r % 3 == 0 {
+                        let self_dmg = (atk.max_hp / 10).max(15);
+                        atk.hp = (atk.hp - self_dmg).max(0);
+                        Some(format!("T{}: {} hurt itself in confusion (-{} HP)!", turn, atk.name, self_dmg))
+                    } else { None }
+                } else {
+                    match atk.status {
+                        VsStatus::Sleep(rem) if rem > 1 => { atk.status = VsStatus::Sleep(rem - 1); Some(format!("T{}: {} is fast asleep!", turn, atk.name)) }
+                        VsStatus::Sleep(_) => { atk.status = VsStatus::None; None }
+                        VsStatus::Paralyze if r % 4 == 0 => Some(format!("T{}: {} is paralyzed!", turn, atk.name)),
+                        _ => None,
+                    }
                 }
             };
             if let Some(msg) = blocked_msg {
-                steps.push(VsStep { turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: true, dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp, st1: f1.status, st2: f2.status, log_text: msg, col: atk_col });
+                steps.push(VsStep {
+                    turn, p1_attacks: p1_atk, move_name: "Status".into(), move_type: "Normal".into(), is_status: true,
+                    dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
+                    st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
+                    stg1: f1.stages, stg2: f2.stages, weather, log_text: msg, col: atk_col,
+                });
                 continue;
             }
+
+            let mv = {
+                let atk = if p1_atk { &mut f1 } else { &mut f2 };
+                if atk.moves[m_idx].pp > 0 { atk.moves[m_idx].pp -= 1; }
+                atk.moves[m_idx].clone()
+            };
+
             if !mv.target_self && ((r % 100) as i32) >= mv.accuracy {
-                steps.push(VsStep { turn, p1_attacks: p1_atk, move_name: mv.name.clone(), move_type: mv.mtype, is_status: true, dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp, st1: f1.status, st2: f2.status, log_text: format!("T{}: {} used {} ({}% acc) — MISSED!", turn, atk_name, mv.name, mv.accuracy), col: atk_col });
+                steps.push(VsStep {
+                    turn, p1_attacks: p1_atk, move_name: mv.name.clone(), move_type: mv.mtype, is_status: true,
+                    dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
+                    st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
+                    stg1: f1.stages, stg2: f2.stages, weather,
+                    log_text: format!("T{}: {} used {} ({}% acc) — MISSED!", turn, atk_name, mv.name, mv.accuracy), col: atk_col,
+                });
                 continue;
             }
+
             if mv.is_status {
                 let mut msg = format!("T{}: {} used {} ({})!", turn, atk_name, mv.name, mv.mtype);
                 if mv.healing > 0 {
                     let h = {
                         let atk = if p1_atk { &mut f1 } else { &mut f2 };
-                        let heal = (atk.max_hp * mv.healing / 100).max(20);
+                        let heal = (atk.max_hp * mv.healing / 100).max(25);
                         atk.hp = (atk.hp + heal).min(atk.max_hp);
                         heal
                     };
-                    msg = format!("T{}: {} used {} -> +{} HP!", turn, atk_name, mv.name, h);
+                    msg = format!("T{}: {} used {} -> recovered +{} HP!", turn, atk_name, mv.name, h);
                 } else if !mv.stat_changes.is_empty() {
                     let note = {
                         let tgt = if mv.target_self == p1_atk { &mut f1 } else { &mut f2 };
@@ -244,7 +385,7 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
                     };
                     msg = format!("T{}: {} used {} ({})!", turn, atk_name, mv.name, note);
                 } else {
-                    let def_status_msg = {
+                    let def_msg = {
                         let def = if p1_atk { &mut f2 } else { &mut f1 };
                         if def.status == VsStatus::None {
                             match mv.ailment.as_str() {
@@ -256,15 +397,20 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
                             }
                         } else { None }
                     };
-                    if let Some(m) = def_status_msg { msg = m; }
+                    if let Some(m) = def_msg { msg = m; }
                 }
-                steps.push(VsStep { turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: true, dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp, st1: f1.status, st2: f2.status, log_text: msg, col: atk_col });
+                steps.push(VsStep {
+                    turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: true,
+                    dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
+                    st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
+                    stg1: f1.stages, stg2: f2.stages, weather, log_text: msg, col: atk_col,
+                });
                 continue;
             }
 
             let crit = r % 16 == 0;
             let roll = 0.85 + ((r % 16) as f32 * 0.01);
-            let (mut dmg, eff, ab) = if p1_atk { calc_dmg(&mv, &f1, &f2, crit, roll) } else { calc_dmg(&mv, &f2, &f1, crit, roll) };
+            let (mut dmg, eff, ab) = if p1_atk { calc_dmg(&mv, &f1, &f2, weather, crit, roll) } else { calc_dmg(&mv, &f2, &f1, weather, crit, roll) };
 
             if let Some(ab_name) = ab {
                 let msg = {
@@ -273,27 +419,54 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
                     else if ab_name == "Water Absorb" || ab_name == "Volt Absorb" { def.hp = (def.hp + def.max_hp / 4).min(def.max_hp); }
                     format!("T{}: {}'s {} blocked {}!", turn, def.name, ab_name, mv.name)
                 };
-                steps.push(VsStep { turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: false, dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp, st1: f1.status, st2: f2.status, log_text: msg, col: (110, 235, 255) });
+                steps.push(VsStep {
+                    turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: false,
+                    dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
+                    st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
+                    stg1: f1.stages, stg2: f2.stages, weather, log_text: msg, col: (110, 235, 255),
+                });
                 continue;
             }
 
-            let mut sturdy_note = "";
+            let mut notes = String::new();
             {
                 let def = if p1_atk { &mut f2 } else { &mut f1 };
-                if dmg >= def.hp && def.hp == def.max_hp && ability_is(def, "sturdy") { dmg = def.hp - 1; sturdy_note = " [Sturdy!]"; }
+                if dmg >= def.hp && def.hp == def.max_hp && def.hp > 1 {
+                    if ability_is(def, "sturdy") { dmg = def.hp - 1; notes.push_str(" [Sturdy!]"); }
+                    else if def.item == VsItem::FocusSash { def.item = VsItem::None; dmg = def.hp - 1; notes.push_str(" [Focus Sash!]"); }
+                }
                 def.hp = (def.hp - dmg).max(0);
+                if def.hp > 0 && def.item == VsItem::SitrusBerry && def.hp * 2 <= def.max_hp {
+                    def.item = VsItem::None;
+                    let bh = (def.max_hp / 4).max(30);
+                    def.hp = (def.hp + bh).min(def.max_hp);
+                    notes.push_str(&format!(" [Sitrus +{}]", bh));
+                }
             }
-            let mut extra = String::new();
-            if mv.drain > 0 && dmg > 0 {
-                let heal = (dmg * mv.drain / 100).max(1);
+            {
                 let atk = if p1_atk { &mut f1 } else { &mut f2 };
-                atk.hp = (atk.hp + heal).min(atk.max_hp);
-                extra = format!(" (+{} drain)", heal);
-            } else if mv.drain < 0 && dmg > 0 {
-                let rec = (dmg * (-mv.drain) / 100).max(1);
-                let atk = if p1_atk { &mut f1 } else { &mut f2 };
-                atk.hp = (atk.hp - rec).max(0);
-                extra = format!(" (-{} recoil)", rec);
+                if mv.drain > 0 && dmg > 0 {
+                    let heal = (dmg * mv.drain / 100).max(1);
+                    atk.hp = (atk.hp + heal).min(atk.max_hp);
+                    notes.push_str(&format!(" (+{} drain)", heal));
+                } else if mv.drain < 0 && dmg > 0 {
+                    let rec = (dmg * (-mv.drain) / 100).max(1);
+                    atk.hp = (atk.hp - rec).max(0);
+                    notes.push_str(&format!(" (-{} recoil)", rec));
+                }
+                if atk.item == VsItem::LifeOrb && dmg > 0 && atk.hp > 0 {
+                    let lo = (atk.max_hp / 10).max(1);
+                    atk.hp = (atk.hp - lo).max(0);
+                    notes.push_str(&format!(" (-{} Orb)", lo));
+                }
+                notes.push_str(apply_move_self_drops(atk, &mv.name));
+                if mv.name.eq_ignore_ascii_case("Outrage") {
+                    match atk.outrage_lock {
+                        None => { atk.outrage_lock = Some((m_idx, 1)); }
+                        Some((_, rem)) if rem > 0 => { atk.outrage_lock = Some((m_idx, rem - 1)); }
+                        Some(_) => { atk.outrage_lock = None; atk.confused = 2; notes.push_str(" [Confused!]"); }
+                    }
+                }
             }
 
             let tag = if eff >= 3.9 { " [4x]" } else if eff >= 1.9 { " [2x]" } else if eff == 0.0 { " [0x]" } else if eff <= 0.51 { " [0.5x]" } else { " [1x]" };
@@ -301,18 +474,33 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
             let cat = if mv.is_physical { "Phys" } else { "Spec" };
             let (dn, dhp, dmax) = if p1_atk { (&f2.name, f2.hp, f2.max_hp) } else { (&f1.name, f1.hp, f1.max_hp) };
             let pct_dmg = (dmg as f32 / dmax.max(1) as f32 * 100.0).round() as i32;
-            let msg = format!("T{}: {} -> {} ({}/{} {}BP): -{} HP ({}%){}{}{}{} | {}: {}/{}", turn, atk_name, mv.name, mv.mtype, cat, mv.power, dmg, pct_dmg, ctag, tag, sturdy_note, extra, dn, dhp, dmax);
-            steps.push(VsStep { turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: false, dmg, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp, st1: f1.status, st2: f2.status, log_text: msg, col: atk_col });
+            let msg = format!("T{}: {} -> {} ({}/{} {}BP): -{} HP ({}%){}{}{} | {}: {}/{}", turn, atk_name, mv.name, mv.mtype, cat, mv.power, dmg, pct_dmg, ctag, tag, notes, dn, dhp, dmax);
+            steps.push(VsStep {
+                turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: false,
+                dmg, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
+                st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
+                stg1: f1.stages, stg2: f2.stages, weather, log_text: msg, col: atk_col,
+            });
         }
 
         for f in [&mut f1, &mut f2] {
             if f.hp == 0 { continue; }
+            if f.item == VsItem::Leftovers && f.hp < f.max_hp { f.hp = (f.hp + (f.max_hp / 16).max(1)).min(f.max_hp); }
+            if matches!(weather, Weather::Sand(_)) && !f.types.iter().any(|t| matches!(t.to_lowercase().as_str(), "rock" | "ground" | "steel")) {
+                f.hp = (f.hp - (f.max_hp / 16).max(1)).max(0);
+            }
             match f.status {
                 VsStatus::Burn => f.hp = (f.hp - (f.max_hp / 16).max(1)).max(0),
                 VsStatus::Poison(n) => { f.hp = (f.hp - (f.max_hp * n as i32 / 16).max(1)).max(0); f.status = VsStatus::Poison(n.saturating_add(1).min(6)); }
                 _ => {}
             }
         }
+        weather = match weather {
+            Weather::Sun(n) if n > 1 => Weather::Sun(n - 1),
+            Weather::Rain(n) if n > 1 => Weather::Rain(n - 1),
+            Weather::Sand(n) if n > 1 => Weather::Sand(n - 1),
+            _ => Weather::None,
+        };
     }
 
     let winner = if f1.hp > 0 && f2.hp == 0 { f1.name.clone() }
@@ -339,34 +527,47 @@ fn fx_projectile(mv_name: &str, mtype: &str, is_status: bool, p1_atk: bool, step
     format!("{}{}", " ".repeat(pos), sym)
 }
 
+fn fmt_hud_name(name: &str, height_m: f32, st: VsStatus, max_w: usize) -> String {
+    let with_h = format!("{} ({:.1}m){}", name, height_m, st.tag());
+    if with_h.chars().count() <= max_w { return pad_right(&with_h, max_w); }
+    let no_h = format!("{}{}", name, st.tag());
+    if no_h.chars().count() <= max_w { return pad_right(&no_h, max_w); }
+    if max_w >= 4 {
+        let cut: String = no_h.chars().take(max_w - 1).collect();
+        format!("{}…", cut)
+    } else {
+        no_h.chars().take(max_w).collect()
+    }
+}
+
 fn bake_proportional_frames(
     raw1: &[(DynamicImage, u64)], h1: f32,
     raw2: &[(DynamicImage, u64)], h2: f32,
-    usable_w: usize, max_rows: usize,
+    usable_w: usize, max_rows: usize, max_upscale: f32,
 ) -> (Vec<(usize, Vec<String>)>, Vec<(usize, Vec<String>)>) {
-    let max_px_h = (max_rows.max(4) * 2) as f32;
+    let max_px_h = (max_rows.max(3) * 2) as f32;
     let (v1, v2) = (visual_scale(h1), visual_scale(h2));
     let ref_v = v1.max(v2).max(0.95);
-    let (f1, f2) = ((v1 / ref_v).clamp(0.42, 1.0), (v2 / ref_v).clamp(0.42, 1.0));
+    let (f1, f2) = ((v1 / ref_v).clamp(0.45, 1.0), (v2 / ref_v).clamp(0.45, 1.0));
 
     let aspect = |r: &[(DynamicImage, u64)]| -> f32 {
         r.first().map(|(im, _)| { let (w, h) = im.dimensions(); (w.max(1) as f32 / h.max(1) as f32).clamp(0.45, 2.2) }).unwrap_or(1.0)
     };
-    let (w1_want, w2_want) = ((max_px_h * f1 * aspect(raw1)).max(8.0), (max_px_h * f2 * aspect(raw2)).max(8.0));
-    let (total, uw) = ((w1_want + w2_want).max(1.0), usable_w.max(16) as f32);
+    let (w1_want, w2_want) = ((max_px_h * f1 * aspect(raw1)).max(6.0), (max_px_h * f2 * aspect(raw2)).max(6.0));
+    let (total, uw) = ((w1_want + w2_want).max(1.0), usable_w.max(12) as f32);
     let (mw1, mw2) = if total <= uw {
         (w1_want.ceil() as u32, w2_want.ceil() as u32)
     } else {
         let r = uw / total;
-        ((w1_want * r).floor().max(8.0) as u32, (w2_want * r).floor().max(8.0) as u32)
+        ((w1_want * r).floor().max(6.0) as u32, (w2_want * r).floor().max(6.0) as u32)
     };
-    let (mh1, mh2) = (((max_px_h * f1).round() as u32).clamp(6, max_rows as u32 * 2), ((max_px_h * f2).round() as u32).clamp(6, max_rows as u32 * 2));
+    let (mh1, mh2) = (((max_px_h * f1).round() as u32).clamp(4, max_rows as u32 * 2), ((max_px_h * f2).round() as u32).clamp(4, max_rows as u32 * 2));
 
     let bake = |raw: &[(DynamicImage, u64)], mw: u32, mh: u32| -> Vec<(usize, Vec<String>)> {
-        if raw.is_empty() { return vec![(8, vec!["[Sprite]".into()])]; }
+        if raw.is_empty() { return vec![(6, vec!["[Art]".into()])]; }
         let (rw, rh) = raw[0].0.dimensions();
-        let sc = (mw as f32 / rw.max(1) as f32).min(mh as f32 / rh.max(1) as f32).min(1.5);
-        let (fw, fh) = (((rw as f32 * sc).round() as u32).clamp(4, mw), ((rh as f32 * sc).round() as u32).clamp(6, mh));
+        let sc = (mw as f32 / rw.max(1) as f32).min(mh as f32 / rh.max(1) as f32).min(max_upscale);
+        let (fw, fh) = (((rw as f32 * sc).round() as u32).clamp(4, mw), ((rh as f32 * sc).round() as u32).clamp(4, mh));
         raw.iter().map(|(im, _)| render_image_halfblock(&resize_hq(im, fw, fh), false)).collect()
     };
     (bake(raw1, mw1, mh1), bake(raw2, mw2, mh2))
@@ -384,7 +585,6 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
     let (start, gold) = (Instant::now(), (255, 215, 70));
     let mut cache_dims = (0usize, 0usize);
     let (mut sp1_frames, mut sp2_frames) = (Vec::new(), Vec::new());
-    let vs_mini = ["█ █ ███", " █  ▀▀█", " █  ▀▀▀"];
 
     let mut step_idx: usize = 0;
     let mut phase: usize = 0;
@@ -399,7 +599,7 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
 
     loop {
         if !paused && !finished {
-            let base_ms: u64 = if phase == 4 { 380 } else if phase == 6 { 1100 } else { 220 };
+            let base_ms: u64 = if phase == 4 { 380 } else if phase == 6 { 1050 } else { 210 };
             let target_ms = (base_ms as f32 / speeds[spd_i]).round().max(60.0) as u64;
             if phase_timer.elapsed() >= Duration::from_millis(target_ms) {
                 phase_timer = Instant::now();
@@ -410,8 +610,7 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                     phase = 0;
                     if auto_follow { scroll_offset = 0; }
                 } else if auto_loop {
-                    step_idx = 0;
-                    phase = 0;
+                    step_idx = 0; phase = 0;
                     if auto_follow { scroll_offset = 0; }
                 } else {
                     finished = true;
@@ -428,14 +627,8 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                         { break; }
                         match k.code {
                             KeyCode::Char(' ') => { paused = !paused; phase_timer = Instant::now(); }
-                            KeyCode::Up | KeyCode::Char('w') | KeyCode::Char('W') => {
-                                auto_follow = false;
-                                scroll_offset = scroll_offset.saturating_add(1);
-                            }
-                            KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('S') => {
-                                scroll_offset = scroll_offset.saturating_sub(1);
-                                if scroll_offset == 0 { auto_follow = true; }
-                            }
+                            KeyCode::Up | KeyCode::Char('w') | KeyCode::Char('W') => { auto_follow = false; scroll_offset = scroll_offset.saturating_add(1); }
+                            KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('S') => { scroll_offset = scroll_offset.saturating_sub(1); if scroll_offset == 0 { auto_follow = true; } }
                             KeyCode::Right | KeyCode::Char('n') | KeyCode::Char('N') => {
                                 if !steps.is_empty() {
                                     if finished { finished = false; step_idx = 0; phase = 5; }
@@ -446,17 +639,10 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                                 }
                             }
                             KeyCode::Left | KeyCode::Char('b') | KeyCode::Char('B') => {
-                                if !steps.is_empty() {
-                                    finished = false;
-                                    step_idx = step_idx.saturating_sub(1);
-                                    phase = 5;
-                                    phase_timer = Instant::now();
-                                }
+                                if !steps.is_empty() { finished = false; step_idx = step_idx.saturating_sub(1); phase = 5; phase_timer = Instant::now(); }
                             }
                             KeyCode::Char('r') | KeyCode::Char('R') => {
-                                step_idx = 0; phase = 0; finished = steps.is_empty();
-                                paused = false; auto_follow = true; scroll_offset = 0;
-                                phase_timer = Instant::now();
+                                step_idx = 0; phase = 0; finished = steps.is_empty(); paused = false; auto_follow = true; scroll_offset = 0; phase_timer = Instant::now();
                             }
                             KeyCode::Char('+') | KeyCode::Char('=') => { spd_i = (spd_i + 1).min(speeds.len() - 1); }
                             KeyCode::Char('-') | KeyCode::Char('_') => { spd_i = spd_i.saturating_sub(1); }
@@ -474,52 +660,92 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         last_draw = Instant::now();
 
         let (tw, th) = crossterm::terminal::size().map(|(w, h)| (w as usize, h as usize)).unwrap_or((80, 28));
-        let box_w = if tw <= 66 { tw.saturating_sub(2).max(32) } else { tw.saturating_sub(4).clamp(58, 110) };
-        let (inner, cw) = (box_w - 2, box_w - 4);
-        let margin = " ".repeat(if tw > box_w + 2 { (tw - box_w) / 2 } else { 1 });
-        let log_view_rows = if th >= 36 { 8 } else if th >= 26 { 5 } else { 3 };
-        let max_sp_rows = th.saturating_sub(12 + log_view_rows).clamp(4, 14);
+        let is_micro = tw < 38 || th < 17;
+        let is_wide = tw >= 94;
+        let is_big = tw >= 132 && th >= 32;
+
+        let box_w = if is_micro { tw.max(20) }
+            else if tw <= 72 { tw.saturating_sub(2).max(34) }
+            else if tw <= 130 { tw.saturating_sub(4).clamp(68, 122) }
+            else { tw.saturating_sub(6).clamp(124, 156) };
+        let (inner, cw) = (box_w.saturating_sub(2), box_w.saturating_sub(4).max(16));
+        let margin = if is_micro { String::new() } else { " ".repeat(if tw > box_w + 2 { (tw - box_w) / 2 } else { 1 }) };
+
+        let log_view_rows = if is_micro { 2 } else if is_big { 9 } else if th >= 34 { 7 } else if th >= 26 { 5 } else { 3 };
+        let hud_overhead = if is_big { 14 } else if is_wide { 13 } else { 12 };
+        let max_sp_rows = if is_big { th.saturating_sub(hud_overhead + log_view_rows).clamp(8, 22) }
+            else if is_wide { th.saturating_sub(hud_overhead + log_view_rows).clamp(6, 16) }
+            else if is_micro { th.saturating_sub(9 + log_view_rows).clamp(3, 6) }
+            else { th.saturating_sub(12 + log_view_rows).clamp(4, 12) };
+
+        let vs_reserve = if is_big { 19 } else if is_wide { 15 } else if is_micro { 4 } else { 12 };
+        let max_upscale = if is_big { 2.25f32 } else if is_wide { 1.65 } else { 1.15 };
 
         if cache_dims != (tw, th) {
             cache_dims = (tw, th);
-            (sp1_frames, sp2_frames) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, cw.saturating_sub(11), max_sp_rows);
+            (sp1_frames, sp2_frames) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, cw.saturating_sub(vs_reserve), max_sp_rows, max_upscale);
         }
 
-        let (hp1, hp2, st1, st2, logged_count) = if steps.is_empty() {
-            (f1.max_hp, f2.max_hp, VsStatus::None, VsStatus::None, 0)
+        let (hp1, hp2, st1, st2, it1, it2, stg1, stg2, wth, logged_count) = if steps.is_empty() {
+            (f1.max_hp, f2.max_hp, VsStatus::None, VsStatus::None, f1.item, f2.item, [0; 5], [0; 5], Weather::None, 0)
         } else if finished {
             let last = steps.last().unwrap();
-            (last.hp1_after, last.hp2_after, last.st1, last.st2, steps.len())
+            (last.hp1_after, last.hp2_after, last.st1, last.st2, last.it1, last.it2, last.stg1, last.stg2, last.weather, steps.len())
         } else {
             let cur = &steps[step_idx];
-            if phase >= 5 { (cur.hp1_after, cur.hp2_after, cur.st1, cur.st2, step_idx + 1) }
-            else { (cur.hp1_before, cur.hp2_before, cur.st1, cur.st2, step_idx + 1) }
+            if phase >= 5 { (cur.hp1_after, cur.hp2_after, cur.st1, cur.st2, cur.it1, cur.it2, cur.stg1, cur.stg2, cur.weather, step_idx + 1) }
+            else { (cur.hp1_before, cur.hp2_before, cur.st1, cur.st2, cur.it1, cur.it2, cur.stg1, cur.stg2, cur.weather, step_idx + 1) }
         };
 
         let tick = (start.elapsed().as_millis() / 165) as usize;
         let bv = "│".truecolor(gold.0, gold.1, gold.2).to_string();
-        let state_str = if finished { format!("FINISHED: {} WINS!", winner) }
-            else if paused { format!("PAUSED (Move {}/{})", step_idx + 1, steps.len()) }
-            else { format!("LIVE {:.1}x (Move {}/{})", speeds[spd_i], step_idx + 1, steps.len()) };
+        let state_str = if finished { format!("WINNER: {}", winner) }
+            else if paused { format!("PAUSED {}/{}", step_idx + 1, steps.len()) }
+            else { format!("{:.1}x Move {}/{}", speeds[spd_i], step_idx + 1, steps.len()) };
+        let top_title = if is_micro { format!("{} | Q", state_str) }
+            else if is_wide { format!("POKEFACT VS ANALYZER  |  {}  |  WEATHER: {}  |  Q / Ctrl+C", state_str, wth.tag()) }
+            else { format!("VS ANALYZER | {} | Q", state_str) };
 
-        let mut buf = String::with_capacity(14336);
+        let mut buf = String::with_capacity(18432);
         buf.push_str("\x1b[?2026h\x1b[H");
         buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("╭{}╮", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
-        buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, center_str(&format!("VS ANALYZER | {} | Q/Ctrl+C", state_str), cw).truecolor(gold.0, gold.1, gold.2).bold(), bv));
+        buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, center_str(&top_title, cw).truecolor(gold.0, gold.1, gold.2).bold(), bv));
         buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
 
-        let hp_w = if cw >= 64 { 16 } else if cw >= 46 { 12 } else { 7 };
-        let p1_lbl = pad_right(&format!("{} ({:.1}m){}", f1.name, f1.height_m, st1.tag()), 18);
-        let p2_lbl = pad_right(&format!("{} ({:.1}m){}", f2.name, f2.height_m, st2.tag()), 18);
-        let p1_hdr = format!("{} {} {}/{}", p1_lbl.truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), hp_bar(hp1, f1.max_hp, hp_w), hp1, f1.max_hp);
-        let p2_hdr = format!("{} {} {}/{}", p2_lbl.truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), hp_bar(hp2, f2.max_hp, hp_w), hp2, f2.max_hp);
-        let p1_vis = 18 + 1 + hp_w + 2 + 1 + format!("{}/{}", hp1, f1.max_hp).len();
-        let p2_vis = 18 + 1 + hp_w + 2 + 1 + format!("{}/{}", hp2, f2.max_hp).len();
-        buf.push_str(&format!("{}{} {}{} {}\x1b[K\r\n", margin, bv, p1_hdr, " ".repeat(cw.saturating_sub(p1_vis)), bv));
-        buf.push_str(&format!("{}{} {}{} {}\x1b[K\r\n", margin, bv, p2_hdr, " ".repeat(cw.saturating_sub(p2_vis)), bv));
+        if is_wide {
+            let side_w = (cw.saturating_sub(4)) / 2;
+            let mid_sp = cw.saturating_sub(side_w * 2);
+            let n1 = fmt_hud_name(&f1.name, f1.height_m, st1, side_w);
+            let n2 = fmt_hud_name(&f2.name, f2.height_m, st2, side_w);
+            buf.push_str(&format!("{}{} {}{}{} {}\x1b[K\r\n", margin, bv, n1.truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), " ".repeat(mid_sp), n2.truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), bv));
+
+            let hp_w = if is_big { 22 } else { 15 };
+            let hp1_s = format!("{}/{}", hp1, f1.max_hp);
+            let hp2_s = format!("{}/{}", hp2, f2.max_hp);
+            let h1_draw = format!("HP {} {}", hp_bar(hp1, f1.max_hp, hp_w), hp1_s);
+            let h2_draw = format!("HP {} {}", hp_bar(hp2, f2.max_hp, hp_w), hp2_s);
+            let h1_vis = 3 + hp_w + 2 + 1 + hp1_s.len();
+            let h2_vis = 3 + hp_w + 2 + 1 + hp2_s.len();
+            buf.push_str(&format!("{}{} {}{}{}{}{} {}\x1b[K\r\n", margin, bv, h1_draw, " ".repeat(side_w.saturating_sub(h1_vis)), " ".repeat(mid_sp), h2_draw, " ".repeat(side_w.saturating_sub(h2_vis)), bv));
+
+            let t1_info = format!("{} | {} | {} {}", f1.types.join("/"), f1.ability, it1.tag(), format_stages(&stg1));
+            let t2_info = format!("{} | {} | {} {}", f2.types.join("/"), f2.ability, it2.tag(), format_stages(&stg2));
+            buf.push_str(&format!("{}{} {}{}{} {}\x1b[K\r\n", margin, bv, pad_right(&t1_info, side_w).dimmed(), " ".repeat(mid_sp), pad_right(&t2_info, side_w).dimmed(), bv));
+        } else {
+            let hp_w = if is_micro { 5 } else if cw >= 48 { 12 } else { 8 };
+            let hp1_s = format!("{}/{}", hp1, f1.max_hp);
+            let hp2_s = format!("{}/{}", hp2, f2.max_hp);
+            let name_w = cw.saturating_sub(hp_w + 4 + hp1_s.len().max(hp2_s.len())).max(6);
+            let n1 = fmt_hud_name(&f1.name, f1.height_m, st1, name_w);
+            let n2 = fmt_hud_name(&f2.name, f2.height_m, st2, name_w);
+            let p1_vis = name_w + 1 + hp_w + 2 + 1 + hp1_s.len();
+            let p2_vis = name_w + 1 + hp_w + 2 + 1 + hp2_s.len();
+            buf.push_str(&format!("{}{} {} {} {}{} {}\x1b[K\r\n", margin, bv, n1.truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), hp_bar(hp1, f1.max_hp, hp_w), hp1_s, " ".repeat(cw.saturating_sub(p1_vis)), bv));
+            buf.push_str(&format!("{}{} {} {} {}{} {}\x1b[K\r\n", margin, bv, n2.truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), hp_bar(hp2, f2.max_hp, hp_w), hp2_s, " ".repeat(cw.saturating_sub(p2_vis)), bv));
+        }
 
         let ((w1, l1), (w2, l2)) = (&sp1_frames[tick % sp1_frames.len()], &sp2_frames[(tick + 1) % sp2_frames.len()]);
-        let arena_h = l1.len().max(l2.len()).max(4).min(max_sp_rows);
+        let arena_h = l1.len().max(l2.len()).max(3).min(max_sp_rows);
         let (hide1, hide2, sh1, sh2) = if finished || steps.is_empty() {
             (hp1 == 0, hp2 == 0, 0usize, 0usize)
         } else {
@@ -532,24 +758,27 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
             )
         };
 
-        let vs_w = 7usize;
+        let avail_mid = cw.saturating_sub(*w1 + *w2 + 2);
+        let (vs_w, vs_rows) = if avail_mid < 6 { (2, vec!["VS"]) } else { vs_emblem(avail_mid, arena_h) };
         let avail = cw.saturating_sub(*w1 + *w2 + vs_w);
         let left_m = (avail / 4 + sh1).min(avail);
         let right_m = (avail / 4 + sh2).min(avail.saturating_sub(left_m));
         let mid_tot = avail.saturating_sub(left_m + right_m);
-        let (m1, m2, vs_top) = (mid_tot / 2, mid_tot - mid_tot / 2, arena_h.saturating_sub(vs_mini.len()) / 2);
+        let (m1, m2, vs_top) = (mid_tot / 2, mid_tot - mid_tot / 2, arena_h.saturating_sub(vs_rows.len()) / 2);
 
         for r in 0..arena_h {
             let (t1, t2) = (arena_h.saturating_sub(l1.len()), arena_h.saturating_sub(l2.len()));
             let s1 = if hide1 || r < t1 { " ".repeat(*w1) } else { l1[r - t1].clone() };
             let s2 = if hide2 || r < t2 { " ".repeat(*w2) } else { l2[r - t2].clone() };
-            let mid = if r >= vs_top && r < vs_top + vs_mini.len() { vs_mini[r - vs_top].truecolor(gold.0, gold.1, gold.2).bold().to_string() } else { " ".repeat(vs_w) };
+            let mid = if r >= vs_top && r < vs_top + vs_rows.len() {
+                vs_rows[r - vs_top].truecolor(gold.0, gold.1, gold.2).bold().to_string()
+            } else { " ".repeat(vs_w) };
             buf.push_str(&format!("{}{} {}{}{}{}{}{}{} {}\x1b[K\r\n", margin, bv, " ".repeat(left_m), s1, " ".repeat(m1), mid, " ".repeat(m2), s2, " ".repeat(right_m), bv));
         }
 
         let (fx_txt, fx_col) = if finished {
             let col = if tick % 2 == 0 { gold } else { (90, 235, 115) };
-            (center_str(&format!("★ WINNER: {} ({} turns) — Scroll log freely! ★", winner, steps.last().map(|s| s.turn).unwrap_or(1)), cw), col)
+            (center_str(&format!("★ WINNER: {} ({} turns) ★", winner, steps.last().map(|s| s.turn).unwrap_or(1)), cw), col)
         } else if let Some(cur) = steps.get(step_idx) {
             let txt = if phase < 5 { fx_projectile(&cur.move_name, &cur.move_type, cur.is_status, cur.p1_attacks, phase, cw) }
                 else if cur.dmg > 0 { center_str(&format!("✖  -{} HP!  ✖", cur.dmg), cw) }
@@ -580,10 +809,12 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         }
 
         buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
-        let ctrl_bar = if cw >= 62 {
-            "[SPACE] Pause  [↑/↓] Scroll Log  [←/→] Step  [R] Replay  [+/-] Speed  [Q] Quit"
-        } else {
+        let ctrl_bar = if cw >= 74 {
+            "[SPACE] Pause  [↑/↓] Scroll Log  [←/→] Step Move  [R] Replay  [+/-] Speed  [Q] Quit"
+        } else if cw >= 46 {
             "[SPC]Pause [W/S]Scroll [N/B]Step [R]Replay [Q]Quit"
+        } else {
+            "[SPC]P [W/S]Log [R]Rep [Q]Quit"
         };
         buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, center_str(ctrl_bar, cw).truecolor(175, 200, 225), bv));
         buf.push_str(&format!("{}{}\x1b[K\r\n\x1b[J\x1b[?2026l", margin, format!("╰{}╯", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
@@ -600,18 +831,18 @@ fn short_stat(s: &str) -> &'static str {
     }
 }
 
-fn print_wrapped_row(text: &str, col: Rgb, is_bold: bool, cw: usize, gold: Rgb) {
+fn print_wrapped_row(margin: &str, text: &str, col: Rgb, is_bold: bool, cw: usize, gold: Rgb) {
     let bv = "│".truecolor(gold.0, gold.1, gold.2);
     for line in wrap_text(text, cw) {
         let p = pad_right(&line, cw);
         let s = if is_bold { p.truecolor(col.0, col.1, col.2).bold() } else { p.truecolor(col.0, col.1, col.2) };
-        println!("  {} {} {}", bv, s, bv);
+        println!("{}{} {} {}", margin, bv, s, bv);
     }
 }
 
 pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool, infinite: bool, shiny: bool) {
     let pb = ProgressBar::new_spinner();
-    pb.set_style(ProgressStyle::default_spinner().template("{spinner:.yellow} Loading forms & optimal movesets for VS arena...").unwrap());
+    pb.set_style(ProgressStyle::default_spinner().template("{spinner:.yellow} Loading forms, items & optimal movesets...").unwrap());
     pb.enable_steady_tick(Duration::from_millis(80));
 
     let (d1, d2) = thread::scope(|s| {
@@ -638,22 +869,21 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
     if animate || infinite {
         play_animated_vs(&d1, &d2, &f1, &f2, &steps, &winner, infinite, shiny);
         println!("\n  {}", format!("VS BATTLE TRANSCRIPT: {} vs {} (Winner: {})", f1.name, f2.name, winner).truecolor(255, 215, 70).bold());
-        for st in &steps {
-            println!("  {}", st.log_text.truecolor(st.col.0, st.col.1, st.col.2));
-        }
+        for st in &steps { println!("  {}", st.log_text.truecolor(st.col.0, st.col.1, st.col.2)); }
         println!();
         if let Some(h) = audio_h { let _ = h.join(); }
         return;
     }
 
     let tw = term_width();
-    let inner_w = tw.saturating_sub(5).clamp(30, 96);
+    let inner_w = if tw >= 120 { tw.saturating_sub(6).clamp(96, 138) } else { tw.saturating_sub(5).clamp(26, 96) };
     let (cw, gold) = (inner_w - 2, (255, 215, 70));
+    let margin = " ".repeat(if tw > inner_w + 4 { (tw - (inner_w + 2)) / 2 } else { 1 });
     let bv = "│".truecolor(gold.0, gold.1, gold.2);
 
     println!();
     for line in wrap_text(&format!("FULL-POWER VS ARENA: {} ({}) VS {} ({})", f1.name, f1.types.join("/"), f2.name, f2.types.join("/")), inner_w + 2) {
-        println!("  {}", center_str(&line, inner_w + 2).truecolor(gold.0, gold.1, gold.2).bold());
+        println!("{}{}", margin, center_str(&line, inner_w + 2).truecolor(gold.0, gold.1, gold.2).bold());
     }
     println!();
 
@@ -662,20 +892,21 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
         let h2 = s.spawn(|| fetch_animated_form_frames(&d2, false, shiny, 1));
         (h1.join().unwrap_or_default(), h2.join().unwrap_or_default())
     });
-    let usable_w = if tw >= 76 { tw.saturating_sub(22) } else { tw.saturating_sub(6) };
-    let (b1, b2) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, usable_w, 16);
+    let usable_w = if tw >= 120 { tw.saturating_sub(28).min(130) } else if tw >= 76 { tw.saturating_sub(22) } else { tw.saturating_sub(6) };
+    let max_sp_h = if tw >= 120 { 22 } else { 16 };
+    let (b1, b2) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, usable_w, max_sp_h, if tw >= 120 { 2.0 } else { 1.4 });
     let (sp1, sp2) = (&b1[0], &b2[0]);
     print_vs_sprites(&format!("[P1] {} ({:.1}m)", f1.name, f1.height_m), sp1.0, &sp1.1, f1.color, &format!("[P2] {} ({:.1}m)", f2.name, f2.height_m), sp2.0, &sp2.1, f2.color);
 
     let s1: Vec<(String, i32)> = d1["stats"].as_array().unwrap().iter().map(|s| (s[0].as_str().unwrap().into(), s[1].as_i64().unwrap() as i32)).collect();
     let s2: Vec<(String, i32)> = d2["stats"].as_array().unwrap().iter().map(|s| (s[0].as_str().unwrap().into(), s[1].as_i64().unwrap() as i32)).collect();
 
-    println!("  {}", format!("╭{}╮", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
+    println!("{}{}", margin, format!("╭{}╮", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
     let sw = if cw >= 66 { (cw - 6) / 2 } else { (cw - 4) / 2 };
     let n1_lbl = if cw >= 66 { format!("{} ({})", f1.name, detect_archetype(&s1)) } else { f1.name.clone() };
     let n2_lbl = if cw >= 66 { format!("{} ({})", f2.name, detect_archetype(&s2)) } else { f2.name.clone() };
-    println!("  {} {}{}{} {}", bv, pad_right(&n1_lbl, sw).truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), center_str("VS", cw - sw * 2).truecolor(gold.0, gold.1, gold.2).bold(), pad_left(&n2_lbl, sw).truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), bv);
-    println!("  {}", format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
+    println!("{}{} {}{}{} {}", margin, bv, pad_right(&n1_lbl, sw).truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), center_str("VS", cw - sw * 2).truecolor(gold.0, gold.1, gold.2).bold(), pad_left(&n2_lbl, sw).truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), bv);
+    println!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
 
     let (mut bst1, mut bst2, mut w1, mut w2) = (0, 0, 0, 0);
     for i in 0..s1.len().min(s2.len()) {
@@ -684,31 +915,31 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
         if v1 > v2 { w1 += 1; } else if v2 > v1 { w2 += 1; }
         let lbl = short_stat(&s1[i].0);
         if cw >= 44 {
-            let bw = ((cw - 20) / 2).clamp(4, 14);
+            let bw = ((cw - 20) / 2).clamp(4, 24);
             let ex = cw.saturating_sub(20 + bw * 2);
             let (c1f, c2f) = (((v1 as f32 / 255.0) * bw as f32).round().min(bw as f32) as usize, ((v2 as f32 / 255.0) * bw as f32).round().min(bw as f32) as usize);
             let b1 = format!("{}{}", "█".repeat(c1f).truecolor(f1.color.0, f1.color.1, f1.color.2), "░".repeat(bw - c1f).truecolor(55, 55, 65));
             let b2 = format!("{}{}", "█".repeat(c2f).truecolor(f2.color.0, f2.color.1, f2.color.2), "░".repeat(bw - c2f).truecolor(55, 55, 65));
-            println!("  {} {} {:>3} {} vs {} {:<3}{} {}", bv, pad_right(lbl, 7).bold(), v1, b1, b2, v2, " ".repeat(ex), bv);
+            println!("{}{} {} {:>3} {} vs {} {:<3}{} {}", margin, bv, pad_right(lbl, 7).bold(), v1, b1, b2, v2, " ".repeat(ex), bv);
         } else {
             let d = if v1 > v2 { format!("P1 +{}", v1 - v2) } else if v2 > v1 { format!("P2 +{}", v2 - v1) } else { "TIE".into() };
-            println!("  {} {} {:>3} vs {:<3} {} {}", bv, pad_right(lbl, 7).bold(), v1, v2, pad_right(&d, cw.saturating_sub(19)), bv);
+            println!("{}{} {} {:>3} vs {:<3} {} {}", margin, bv, pad_right(lbl, 7).bold(), v1, v2, pad_right(&d, cw.saturating_sub(19)), bv);
         }
     }
 
-    println!("  {}", format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
-    print_wrapped_row(&format!("BST: {} ({}) vs {} ({}) | Stats: {}-{} | Abilities: {} vs {}", f1.name, bst1, f2.name, bst2, w1, w2, f1.ability, f2.ability), (255, 235, 140), true, cw, gold);
-    println!("  {}", format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
-    for st in &steps { print_wrapped_row(&st.log_text, st.col, false, cw, gold); }
+    println!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
+    print_wrapped_row(&margin, &format!("BST: {} ({}) vs {} ({}) | Stats: {}-{} | Items: {} vs {}", f1.name, bst1, f2.name, bst2, w1, w2, f1.item.tag(), f2.item.tag()), (255, 235, 140), true, cw, gold);
+    println!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
+    for st in &steps { print_wrapped_row(&margin, &st.log_text, st.col, false, cw, gold); }
 
     let (pct1, pct2) = (((end_hp1 as f32 / f1.max_hp as f32) * 100.0).round() as i32, ((end_hp2 as f32 / f2.max_hp as f32) * 100.0).round() as i32);
-    println!("  {}", format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
-    let hp_w = cw.saturating_sub(18).clamp(6, 22);
-    let pad_e = cw.saturating_sub(18 + hp_w);
-    println!("  {} {} {} {:>3}%{} {}", bv, pad_right(&f1.name, 10).truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), hp_bar(end_hp1, f1.max_hp, hp_w), pct1, " ".repeat(pad_e), bv);
-    println!("  {} {} {} {:>3}%{} {}", bv, pad_right(&f2.name, 10).truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), hp_bar(end_hp2, f2.max_hp, hp_w), pct2, " ".repeat(pad_e), bv);
-    print_wrapped_row(&format!("WINNER: {} (KO in {} turns | Tip: add --animate to analyze live!)", winner, steps.last().map(|s| s.turn).unwrap_or(1)), gold, true, cw, gold);
-    println!("  {}\n", format!("╰{}╯", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
+    println!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
+    let hp_w = cw.saturating_sub(24).clamp(6, 36);
+    let pad_e = cw.saturating_sub(24 + hp_w);
+    println!("{}{} {} {} {:>3}%{} {}", margin, bv, pad_right(&f1.name, 16).truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), hp_bar(end_hp1, f1.max_hp, hp_w), pct1, " ".repeat(pad_e), bv);
+    println!("{}{} {} {} {:>3}%{} {}", margin, bv, pad_right(&f2.name, 16).truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), hp_bar(end_hp2, f2.max_hp, hp_w), pct2, " ".repeat(pad_e), bv);
+    print_wrapped_row(&margin, &format!("WINNER: {} (KO in {} turns | Tip: add --animate to analyze live!)", winner, steps.last().map(|s| s.turn).unwrap_or(1)), gold, true, cw, gold);
+    println!("{}{}\n", margin, format!("╰{}╯", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
 
     if let Some(h) = audio_h { let _ = h.join(); }
 }
