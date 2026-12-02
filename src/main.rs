@@ -72,6 +72,161 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     lines
 }
 
+pub fn normalize_form_query(raw: &str) -> String {
+    let cleaned = raw.trim().to_lowercase().replace(['_', ' '], "-");
+    let parts: Vec<&str> = cleaned.split('-').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() { return String::new(); }
+    if parts.len() == 1 { return parts[0].to_string(); }
+
+    let joined = parts.join("-");
+    match joined.as_str() {
+        "ash-greninja" | "greninja-ash" => return "greninja-battle-bond".into(),
+        "dusk-mane-necrozma" | "necrozma-dusk-mane" | "necrozma-duskmane" => return "necrozma-dusk".into(),
+        "dawn-wings-necrozma" | "necrozma-dawn-wings" | "necrozma-dawnwings" => return "necrozma-dawn".into(),
+        "ultra-necrozma" => return "necrozma-ultra".into(),
+        "ice-rider-calyrex" | "calyrex-ice-rider" => return "calyrex-ice".into(),
+        "shadow-rider-calyrex" | "calyrex-shadow-rider" => return "calyrex-shadow".into(),
+        "black-kyurem" => return "kyurem-black".into(),
+        "white-kyurem" => return "kyurem-white".into(),
+        "eternamax-eternatus" => return "eternatus-eternamax".into(),
+        "rapid-strike-urshifu" => return "urshifu-rapid-strike".into(),
+        "single-strike-urshifu" => return "urshifu-single-strike".into(),
+        "gmax-rapid-strike-urshifu" | "urshifu-gmax-rapid" => return "urshifu-rapid-strike-gmax".into(),
+        "gmax-single-strike-urshifu" | "urshifu-gmax" => return "urshifu-single-strike-gmax".into(),
+        _ => {}
+    }
+
+    match parts[0] {
+        "mega" => {
+            if parts.len() >= 3 && matches!(*parts.last().unwrap(), "x" | "y") {
+                let xy = *parts.last().unwrap();
+                let base = parts[1..parts.len() - 1].join("-");
+                return format!("{}-mega-{}", base, xy);
+            }
+            return format!("{}-mega", parts[1..].join("-"));
+        }
+        "gmax" | "gigantamax" => return format!("{}-gmax", parts[1..].join("-")),
+        "alola" | "alolan" => return format!("{}-alola", parts[1..].join("-")),
+        "galar" | "galarian" => return format!("{}-galar", parts[1..].join("-")),
+        "hisui" | "hisuian" => return format!("{}-hisui", parts[1..].join("-")),
+        "paldea" | "paldean" => return format!("{}-paldea", parts[1..].join("-")),
+        "primal" => return format!("{}-primal", parts[1..].join("-")),
+        "origin" => return format!("{}-origin", parts[1..].join("-")),
+        "crowned" => return format!("{}-crowned", parts[1..].join("-")),
+        "therian" => return format!("{}-therian", parts[1..].join("-")),
+        _ => {}
+    }
+
+    if let Some(rest) = joined.strip_suffix("-megax") { return format!("{}-mega-x", rest); }
+    if let Some(rest) = joined.strip_suffix("-megay") { return format!("{}-mega-y", rest); }
+    if let Some(rest) = joined.strip_suffix("-gigantamax") { return format!("{}-gmax", rest); }
+    if let Some(rest) = joined.strip_suffix("-alolan") { return format!("{}-alola", rest); }
+    if let Some(rest) = joined.strip_suffix("-galarian") { return format!("{}-galar", rest); }
+    if let Some(rest) = joined.strip_suffix("-hisuian") { return format!("{}-hisui", rest); }
+    if let Some(rest) = joined.strip_suffix("-paldean") { return format!("{}-paldea", rest); }
+
+    joined
+}
+
+pub fn showdown_slug(raw_slug: &str) -> String {
+    let s = raw_slug.trim().to_lowercase();
+    match s.as_str() {
+        "necrozma-dusk" => return "necrozma-duskmane".into(),
+        "necrozma-dawn" => return "necrozma-dawnwings".into(),
+        "greninja-battle-bond" => return "greninja-ash".into(),
+        "urshifu-rapid-strike-gmax" => return "urshifu-rapidstrikegmax".into(),
+        "urshifu-single-strike-gmax" => return "urshifu-gmax".into(),
+        "urshifu-rapid-strike" => return "urshifu-rapidstrike".into(),
+        "urshifu-single-strike" => return "urshifu".into(),
+        "ho-oh" => return "hooh".into(),
+        "porygon-z" => return "porygonz".into(),
+        "jangmo-o" => return "jangmoo".into(),
+        "hakamo-o" => return "hakamoo".into(),
+        "kommo-o" => return "kommoo".into(),
+        "mr-mime" => return "mrmime".into(),
+        "mr-mime-galar" => return "mrmime-galar".into(),
+        "mr-rime" => return "mrrime".into(),
+        "mime-jr" => return "mimejr".into(),
+        "type-null" => return "typenull".into(),
+        "giratina-altered" => return "giratina".into(),
+        "deoxys-normal" => return "deoxys".into(),
+        "aegislash-shield" => return "aegislash".into(),
+        "mimikyu-disguised" => return "mimikyu".into(),
+        _ => {}
+    }
+    if let Some(base) = s.strip_suffix("-mega-x") {
+        let b: String = base.chars().filter(|c| c.is_alphanumeric()).collect();
+        return format!("{}-megax", b);
+    }
+    if let Some(base) = s.strip_suffix("-mega-y") {
+        let b: String = base.chars().filter(|c| c.is_alphanumeric()).collect();
+        return format!("{}-megay", b);
+    }
+    for suf in [
+        "-gmax", "-mega", "-alola", "-galar", "-hisui", "-paldea", "-primal", "-origin",
+        "-crowned", "-therian", "-black", "-white", "-ultra", "-ice", "-shadow", "-eternamax",
+        "-attack", "-defense", "-speed", "-blade", "-stellar", "-heat", "-wash", "-frost",
+        "-fan", "-mow", "-sky", "-midnight", "-dusk", "-school", "-hero", "-unbound",
+        "-complete", "-10", "-resolute", "-pirouette",
+    ] {
+        if let Some(base) = s.strip_suffix(suf) {
+            let b: String = base.chars().filter(|c| c.is_alphanumeric()).collect();
+            return format!("{}{}", b, suf);
+        }
+    }
+    s.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+pub fn gmax_signature_move(raw_slug: &str, primary_type: &str) -> Option<(&'static str, &'static str, i32)> {
+    if !raw_slug.ends_with("-gmax") { return None; }
+    let res = match raw_slug {
+        "charizard-gmax" => ("G-Max Wildfire", "Fire", 160),
+        "venusaur-gmax" => ("G-Max Vine Lash", "Grass", 150),
+        "blastoise-gmax" => ("G-Max Cannonade", "Water", 150),
+        "gengar-gmax" => ("G-Max Terror", "Ghost", 150),
+        "pikachu-gmax" => ("G-Max Volt Crash", "Electric", 150),
+        "eevee-gmax" => ("G-Max Cuddle", "Normal", 150),
+        "meowth-gmax" => ("G-Max Gold Rush", "Normal", 150),
+        "machamp-gmax" => ("G-Max Chi Strike", "Fighting", 150),
+        "snorlax-gmax" => ("G-Max Replenish", "Normal", 150),
+        "lapras-gmax" => ("G-Max Resonance", "Ice", 145),
+        "corviknight-gmax" => ("G-Max Wind Rage", "Flying", 150),
+        "duraludon-gmax" => ("G-Max Depletion", "Dragon", 150),
+        "cinderace-gmax" => ("G-Max Fireball", "Fire", 160),
+        "intellion-gmax" | "inteleon-gmax" => ("G-Max Hydrosnipe", "Water", 160),
+        "rillaboom-gmax" => ("G-Max Drum Solo", "Grass", 160),
+        "urshifu-single-strike-gmax" => ("G-Max One Blow", "Dark", 160),
+        "urshifu-rapid-strike-gmax" => ("G-Max Rapid Flow", "Water", 160),
+        "melmetal-gmax" => ("G-Max Meltdown", "Steel", 155),
+        "grimmsnarl-gmax" => ("G-Max Snooze", "Dark", 150),
+        "hatterene-gmax" => ("G-Max Smite", "Fairy", 150),
+        "toxtricity-amped-gmax" | "toxtricity-low-key-gmax" => ("G-Max Stun Shock", "Electric", 150),
+        "centiskorch-gmax" => ("G-Max Centiferno", "Fire", 150),
+        "copperajah-gmax" => ("G-Max Steelsurge", "Steel", 150),
+        _ => match primary_type.to_lowercase().as_str() {
+            "fire" => ("Max Flare", "Fire", 140),
+            "water" => ("Max Geyser", "Water", 140),
+            "grass" => ("Max Overgrowth", "Grass", 140),
+            "electric" => ("Max Lightning", "Electric", 140),
+            "dragon" => ("Max Wyrmwind", "Dragon", 140),
+            "ghost" => ("Max Phantasm", "Ghost", 140),
+            "dark" => ("Max Darkness", "Dark", 140),
+            "steel" => ("Max Steelspike", "Steel", 140),
+            "fairy" => ("Max Starfall", "Fairy", 140),
+            "fighting" => ("Max Knuckle", "Fighting", 130),
+            "psychic" => ("Max Mindstorm", "Psychic", 140),
+            "ground" => ("Max Quake", "Ground", 140),
+            "rock" => ("Max Rockfall", "Rock", 140),
+            "ice" => ("Max Hailstorm", "Ice", 140),
+            "flying" => ("Max Airstream", "Flying", 140),
+            "poison" => ("Max Ooze", "Poison", 130),
+            "bug" => ("Max Flutterby", "Bug", 140),
+            _ => ("Max Strike", "Normal", 140),
+        },
+    };
+    Some(res)
+}
+
 fn cache_path() -> PathBuf { let mut d = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")); d.push(".pokefact_cache.json"); d }
 fn names_cache_path() -> PathBuf { let mut d = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")); d.push(".pokefact_names.json"); d }
 fn cries_dir() -> PathBuf { let mut d = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")); d.push(".pokefact_cries"); let _ = fs::create_dir_all(&d); d }
@@ -96,7 +251,7 @@ pub fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
 
 pub fn spawn_play_cry(id: i64, name: String, cry_url: String) -> Option<thread::JoinHandle<()>> {
     Some(thread::spawn(move || {
-        let slug: String = name.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+        let slug = showdown_slug(&name);
         let (mp3, ogg) = (cries_dir().join(format!("{}.mp3", id)), cries_dir().join(format!("{}.ogg", id)));
         let audio_file = if mp3.exists() { Some(mp3) }
             else if let Some(b) = fetch_bytes(&format!("https://play.pokemonshowdown.com/audio/cries/{}.mp3", slug)) { let _ = fs::write(&mp3, &b); Some(mp3) }
@@ -159,7 +314,7 @@ fn autocorrect_name(query: &str) -> Option<String> {
     let names: Vec<String> = if let Ok(c) = fs::read_to_string(&path) {
         serde_json::from_str(&c).unwrap_or_default()
     } else {
-        let json: Value = ureq::get("https://pokeapi.co/api/v2/pokemon-species?limit=1025").call().ok()?.into_json().ok()?;
+        let json: Value = ureq::get("https://pokeapi.co/api/v2/pokemon?limit=1400").call().ok()?.into_json().ok()?;
         let list: Vec<String> = json["results"].as_array()?.iter().filter_map(|r| r["name"].as_str().map(String::from)).collect();
         let _ = fs::write(path, serde_json::to_string(&list).unwrap_or_default());
         list
@@ -167,7 +322,7 @@ fn autocorrect_name(query: &str) -> Option<String> {
     let mut best: Option<(String, f32)> = None;
     for candidate in names {
         let (dist, sim) = fuzzy_match(query, &candidate);
-        if sim >= 0.65 && dist <= 3 && best.as_ref().map(|(_, s)| sim > *s).unwrap_or(true) { best = Some((candidate, sim)); }
+        if sim >= 0.68 && dist <= 3 && best.as_ref().map(|(_, s)| sim > *s).unwrap_or(true) { best = Some((candidate, sim)); }
     }
     best.map(|(n, _)| n)
 }
@@ -219,7 +374,7 @@ pub fn type_matchups(types: &[String]) -> (Vec<String>, Vec<String>, Vec<String>
 pub fn signature_move_for_type(t: &str, physical: bool) -> &'static str {
     match (t.to_lowercase().as_str(), physical) {
         ("fire", true) => "Flare Blitz", ("fire", false) => "Flamethrower",
-        ("water", true) => "Liquidation", ("water", false) => "Hydro Pump",
+        ("water", true) => "Liquidation", ("water", false) => "Surf",
         ("electric", true) => "Wild Charge", ("electric", false) => "Thunderbolt",
         ("grass", true) => "Leaf Blade", ("grass", false) => "Energy Ball",
         ("ice", true) => "Icicle Crash", ("ice", false) => "Ice Beam",
@@ -231,11 +386,11 @@ pub fn signature_move_for_type(t: &str, physical: bool) -> &'static str {
         ("bug", true) => "X-Scissor", ("bug", false) => "Bug Buzz",
         ("rock", true) => "Stone Edge", ("rock", false) => "Power Gem",
         ("ghost", true) => "Poltergeist", ("ghost", false) => "Shadow Ball",
-        ("dragon", true) => "Outrage", ("dragon", false) => "Draco Meteor",
+        ("dragon", true) => "Dragon Claw", ("dragon", false) => "Dragon Pulse",
         ("dark", true) => "Crunch", ("dark", false) => "Dark Pulse",
-        ("steel", true) => "Meteor Mash", ("steel", false) => "Flash Cannon",
+        ("steel", true) => "Iron Head", ("steel", false) => "Flash Cannon",
         ("fairy", true) => "Play Rough", ("fairy", false) => "Moonblast",
-        (_, true) => "Double-Edge", (_, false) => "Hyper Voice",
+        (_, true) => "Body Slam", (_, false) => "Hyper Voice",
     }
 }
 
@@ -396,59 +551,81 @@ fn fan_theories(name_lower: &str) -> Vec<&'static str> {
 }
 
 pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
-    let mut key = query.trim().to_lowercase();
+    let mut key = normalize_form_query(query);
+    if key.is_empty() { return None; }
     if !force_refresh {
         if let Some(cached) = load_cache(&key) {
-            if cached.get("evo_lines").is_some() && cached.get("art_v").and_then(|v| v.as_i64()) == Some(2) { return Some(cached); }
+            if cached.get("art_v").and_then(|v| v.as_i64()) == Some(3) { return Some(cached); }
         }
     }
-    let resp = match ureq::get(&format!("https://pokeapi.co/api/v2/pokemon-species/{}", key)).call() {
-        Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => {
-            let fixed = autocorrect_name(&key)?;
-            println!("  {}", format!("Did you mean '{}'? Loading it...", fixed).yellow().bold());
-            key = fixed;
-            if !force_refresh {
-                if let Some(cached) = load_cache(&key) {
-                    if cached.get("evo_lines").is_some() && cached.get("art_v").and_then(|v| v.as_i64()) == Some(2) { return Some(cached); }
-                }
+
+    let (pokemon_resp, species_json) = if let Ok(r) = ureq::get(&format!("https://pokeapi.co/api/v2/pokemon/{}", key)).call() {
+        let p_json: Value = r.into_json().ok()?;
+        let sp_url = p_json["species"]["url"].as_str()?.to_string();
+        let sp_json: Value = ureq::get(&sp_url).call().ok()?.into_json().ok()?;
+        (p_json, sp_json)
+    } else if let Ok(r) = ureq::get(&format!("https://pokeapi.co/api/v2/pokemon-species/{}", key)).call() {
+        let sp_json: Value = r.into_json().ok()?;
+        let vars = sp_json["varieties"].as_array()?;
+        let def_url = vars.iter().find(|v| v["is_default"].as_bool().unwrap_or(false))
+            .and_then(|v| v["pokemon"]["url"].as_str())
+            .unwrap_or_else(|| vars[0]["pokemon"]["url"].as_str().unwrap());
+        let p_json: Value = ureq::get(def_url).call().ok()?.into_json().ok()?;
+        (p_json, sp_json)
+    } else if let Some(fixed) = autocorrect_name(&key) {
+        println!("  {}", format!("Did you mean '{}'? Loading it...", fixed).yellow().bold());
+        key = fixed;
+        if !force_refresh {
+            if let Some(cached) = load_cache(&key) {
+                if cached.get("art_v").and_then(|v| v.as_i64()) == Some(3) { return Some(cached); }
             }
-            ureq::get(&format!("https://pokeapi.co/api/v2/pokemon-species/{}", key)).call().ok()?
         }
-        Err(e) => { eprintln!("\n  Network error: {}", e); return None; }
+        let p_json: Value = ureq::get(&format!("https://pokeapi.co/api/v2/pokemon/{}", key)).call().ok()?.into_json().ok()?;
+        let sp_url = p_json["species"]["url"].as_str()?.to_string();
+        let sp_json: Value = ureq::get(&sp_url).call().ok()?.into_json().ok()?;
+        (p_json, sp_json)
+    } else {
+        return None;
     };
 
-    let species_json: Value = resp.into_json().ok()?;
-    let raw_name = species_json["name"].as_str()?.to_string();
-    let name = raw_name.to_uppercase();
-    let id = species_json["id"].as_i64().unwrap_or(0);
+    let raw_slug = pokemon_resp["name"].as_str()?.to_string();
+    let species_name = species_json["name"].as_str().unwrap_or(&raw_slug).to_string();
+    let is_alt_form = raw_slug != species_name;
+    let is_gmax = raw_slug.ends_with("-gmax");
+    let display_name = if is_alt_form { raw_slug.replace('-', " ").to_uppercase() } else { species_name.to_uppercase() };
+    let id = pokemon_resp["id"].as_i64().unwrap_or(species_json["id"].as_i64().unwrap_or(0));
+    let dex_id = species_json["id"].as_i64().unwrap_or(id);
     let genus = species_json["genera"].as_array().and_then(|a| a.iter().find(|g| g["language"]["name"].as_str() == Some("en"))).and_then(|g| g["genus"].as_str()).unwrap_or("Unknown Pokemon").to_string();
     let generation = species_json["generation"]["name"].as_str().unwrap_or("unknown").replace("generation-", "Gen ").to_uppercase();
     let capture_rate = species_json["capture_rate"].as_i64().unwrap_or(0);
     let varieties = species_json["varieties"].as_array()?;
-    let default_var_url = varieties.iter().find(|v| v["is_default"].as_bool().unwrap_or(false)).and_then(|v| v["pokemon"]["url"].as_str()).unwrap_or_else(|| varieties[0]["pokemon"]["url"].as_str().unwrap()).to_string();
+    let default_var_url = varieties.iter().find(|v| v["is_default"].as_bool().unwrap_or(false))
+        .and_then(|v| v["pokemon"]["url"].as_str())
+        .unwrap_or_else(|| varieties[0]["pokemon"]["url"].as_str().unwrap()).to_string();
     let evo_url = species_json["evolution_chain"]["url"].as_str().map(String::from);
+    let need_base_moves = pokemon_resp["moves"].as_array().map(|a| a.is_empty()).unwrap_or(true);
 
-    let (pokemon_resp_opt, bulba, (evo_chain_str, evo_lines)) = thread::scope(|s| {
-        let h_poke = s.spawn(|| ureq::get(&default_var_url).call().ok().and_then(|r| r.into_json::<Value>().ok()));
-        let h_bulba = s.spawn(|| fetch_bulbapedia(&raw_name));
+    let (base_moves_resp, bulba, (evo_chain_str, evo_lines)) = thread::scope(|s| {
+        let h_bm = s.spawn(|| {
+            if need_base_moves { ureq::get(&default_var_url).call().ok().and_then(|r| r.into_json::<Value>().ok()) } else { None }
+        });
+        let h_bulba = s.spawn(|| fetch_bulbapedia(&species_name));
         let h_evo = s.spawn(|| {
             if let Some(u) = evo_url {
                 if let Some(evo_resp) = ureq::get(&u).call().ok().and_then(|r| r.into_json::<Value>().ok()) {
-                    return build_evolution_data(&evo_resp["chain"], &raw_name.capitalize());
+                    return build_evolution_data(&evo_resp["chain"], &species_name.capitalize());
                 }
             }
-            let fb = raw_name.capitalize();
+            let fb = species_name.capitalize();
             (fb.clone(), vec![fb])
         });
         (
-            h_poke.join().ok().flatten(),
+            h_bm.join().ok().flatten(),
             h_bulba.join().unwrap_or(BulbapediaData { anime_moves: vec![], manga_moves: vec![], trivia_and_lore: vec![], anime_manga_lore: vec![] }),
-            h_evo.join().unwrap_or_else(|_| { let fb = raw_name.capitalize(); (fb.clone(), vec![fb]) }),
+            h_evo.join().unwrap_or_else(|_| { let fb = species_name.capitalize(); (fb.clone(), vec![fb]) }),
         )
     });
 
-    let pokemon_resp = pokemon_resp_opt?;
     let (height, weight) = (pokemon_resp["height"].as_f64().unwrap_or(0.0) / 10.0, pokemon_resp["weight"].as_f64().unwrap_or(0.0) / 10.0);
     let cry_url = pokemon_resp["cries"]["latest"].as_str().or_else(|| pokemon_resp["cries"]["legacy"].as_str()).unwrap_or("").to_string();
     let types: Vec<String> = pokemon_resp["types"].as_array().unwrap_or(&vec![]).iter().filter_map(|t| t["type"]["name"].as_str().map(|s| s.capitalize())).collect();
@@ -465,11 +642,13 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
         Some((sn, s["base_stat"].as_i64()? as i32))
     }).collect();
 
-    let (mut level_moves, mut tm_moves, mut tutor_moves, mut egg_moves) = (Vec::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    if let Some(moves_arr) = pokemon_resp["moves"].as_array() {
+    let moves_src = base_moves_resp.as_ref().unwrap_or(&pokemon_resp);
+    let (mut level_moves, mut tm_moves, mut tutor_moves, mut egg_moves, mut all_learnset) = (Vec::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    if let Some(moves_arr) = moves_src["moves"].as_array() {
         for m in moves_arr {
-            if let Some(m_name) = m["move"]["name"].as_str() {
-                let clean = m_name.split('-').map(|p| p.capitalize()).collect::<Vec<_>>().join(" ");
+            if let Some(m_slug) = m["move"]["name"].as_str() {
+                all_learnset.insert(m_slug.to_string());
+                let clean = m_slug.split('-').map(|p| p.capitalize()).collect::<Vec<_>>().join(" ");
                 if let Some(details) = m["version_group_details"].as_array() {
                     let mut best_lvl = None;
                     for d in details {
@@ -516,33 +695,38 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
         if i < pokedex_entries.len() { combined_lore.push(pokedex_entries[i].clone()); }
     }
 
-    let form_urls: Vec<(String, String)> = varieties.iter().filter(|v| !v["is_default"].as_bool().unwrap_or(false)).take(10)
-        .filter_map(|v| Some((v["pokemon"]["name"].as_str()?.to_string(), v["pokemon"]["url"].as_str()?.to_string()))).collect();
+    let form_slugs: Vec<String> = varieties.iter().filter_map(|v| v["pokemon"]["name"].as_str().map(String::from)).collect();
     let mut alt_forms = serde_json::Map::new();
-    let fetched_forms: Vec<(String, String)> = thread::scope(|s| {
-        let hs: Vec<_> = form_urls.into_iter().map(|(vn, vu)| s.spawn(move || {
-            let vj = ureq::get(&vu).call().ok()?.into_json::<Value>().ok()?;
-            let sp = vj["sprites"]["front_default"].as_str().or_else(|| vj["sprites"]["other"]["official-artwork"]["front_default"].as_str())?.to_string();
-            Some((vn, sp))
-        })).collect();
-        hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
-    });
-    for (vn, sp) in fetched_forms { alt_forms.insert(vn, Value::String(sp)); }
+    if !is_alt_form {
+        let form_urls: Vec<(String, String)> = varieties.iter().filter(|v| !v["is_default"].as_bool().unwrap_or(false)).take(10)
+            .filter_map(|v| Some((v["pokemon"]["name"].as_str()?.to_string(), v["pokemon"]["url"].as_str()?.to_string()))).collect();
+        let fetched_forms: Vec<(String, String)> = thread::scope(|s| {
+            let hs: Vec<_> = form_urls.into_iter().map(|(vn, vu)| s.spawn(move || {
+                let vj = ureq::get(&vu).call().ok()?.into_json::<Value>().ok()?;
+                let sp = vj["sprites"]["front_default"].as_str().or_else(|| vj["sprites"]["other"]["official-artwork"]["front_default"].as_str())?.to_string();
+                Some((vn, sp))
+            })).collect();
+            hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+        });
+        for (vn, sp) in fetched_forms { alt_forms.insert(vn, Value::String(sp)); }
+    }
 
     let compiled = serde_json::json!({
-        "art_v": 2, "id": id, "name": name, "genus": genus, "generation": generation, "capture_rate": capture_rate,
+        "art_v": 3, "id": dex_id, "form_id": id, "raw_slug": raw_slug, "species": species_name, "is_gmax": is_gmax,
+        "name": display_name, "genus": genus, "generation": generation, "capture_rate": capture_rate,
         "height": height, "weight": weight, "cry_url": cry_url, "types": types, "abilities": abilities, "stats": stats,
         "level_moves": level_moves, "tm_moves": tm_moves.into_iter().collect::<Vec<_>>(),
         "tutor_moves": tutor_moves.into_iter().collect::<Vec<_>>(), "egg_moves": egg_moves.into_iter().collect::<Vec<_>>(),
+        "all_learnset": all_learnset.into_iter().collect::<Vec<_>>(),
         "anime_moves": bulba.anime_moves, "manga_moves": bulba.manga_moves, "anime_manga_lore": bulba.anime_manga_lore,
         "normal_sprite": normal_sprite, "shiny_sprite": shiny_sprite, "hd_artwork": hd_artwork, "hd_artwork_shiny": hd_artwork_shiny,
         "animated_sprite": animated_sprite, "lore": combined_lore, "quiz_clues": raw_dex_short,
-        "evolution": evo_chain_str, "evo_lines": evo_lines, "alt_forms": alt_forms
+        "evolution": evo_chain_str, "evo_lines": evo_lines, "alt_forms": alt_forms, "form_slugs": form_slugs
     });
 
     save_cache(&key, &compiled);
-    save_cache(&id.to_string(), &compiled);
-    save_cache(&raw_name.to_lowercase(), &compiled);
+    save_cache(&raw_slug.to_lowercase(), &compiled);
+    if !is_alt_form { save_cache(&dex_id.to_string(), &compiled); }
     Some(compiled)
 }
 
@@ -569,8 +753,9 @@ fn print_move_block(title: &str, moves: &[String], box_w: usize, accent: Rgb) {
 pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play_audio: bool, hd_mode: bool) {
     let _ = hd_mode;
     let name = data["name"].as_str().unwrap_or("UNKNOWN");
+    let raw_slug = data["raw_slug"].as_str().unwrap_or(name);
     let id = data["id"].as_i64().unwrap_or(0);
-    let audio_handle = if play_audio { spawn_play_cry(id, name.to_string(), data["cry_url"].as_str().unwrap_or("").to_string()) } else { None };
+    let audio_handle = if play_audio { spawn_play_cry(id, raw_slug.to_string(), data["cry_url"].as_str().unwrap_or("").to_string()) } else { None };
     let types: Vec<String> = data["types"].as_array().unwrap_or(&vec![]).iter().filter_map(|t| t.as_str().map(String::from)).collect();
     let abilities: Vec<String> = data["abilities"].as_array().unwrap_or(&vec![]).iter().filter_map(|a| a.as_str().map(String::from)).collect();
     let stats: Vec<(String, i32)> = data["stats"].as_array().unwrap_or(&vec![]).iter().filter_map(|s| Some((s[0].as_str()?.to_string(), s[1].as_i64()? as i32))).collect();
@@ -612,6 +797,11 @@ pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play
     print_wrapped_box_row("TYPE", &types.join(" / "), theme.primary, theme.secondary, content_w, theme);
     print_wrapped_box_row("ROLE", detect_archetype(&stats), theme.primary, theme.primary, content_w, theme);
     print_wrapped_box_row("ABILITIES", &abilities.join(", "), theme.primary, (235, 235, 240), content_w, theme);
+
+    let form_slugs: Vec<String> = data["form_slugs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    if form_slugs.len() > 1 {
+        print_wrapped_box_row("FORMS", &form_slugs.join(", "), theme.primary, (255, 215, 110), content_w, theme);
+    }
 
     let evo_lines: Vec<String> = data["evo_lines"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
     if evo_lines.len() > 1 {
@@ -674,7 +864,8 @@ pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play
     print_move_block("MOVE TUTOR ATTACKS", &extract("tutor_moves"), box_inner, (110, 220, 255));
     print_move_block("EGG / BREEDING ATTACKS", &extract("egg_moves"), box_inner, (130, 235, 150));
 
-    let theories = fan_theories(&name.to_lowercase());
+    let sp_low = data["species"].as_str().unwrap_or(name).to_lowercase();
+    let theories = fan_theories(&sp_low);
     if !theories.is_empty() {
         println!("\n  {}", "FAN THEORIES & LORE".truecolor(255, 110, 175).bold());
         for (i, th) in theories.iter().enumerate() {
@@ -716,20 +907,20 @@ impl Capitalize for str {
 
 fn print_help() {
     println!("\n  {}", "POKEFACT — TERMINAL POKEDEX & BATTLE ENGINE".bright_cyan().bold());
-    println!("  {}\n", "Format: pokefact [pokemon / command] [flags]  (Max quality always ON)".dimmed());
-    println!("  {}", "1. POKEDEX LOOKUPS".yellow().bold());
+    println!("  {}\n", "Supports ALL forms: mewtwo-mega-x, charizard-gmax, raichu-alola, zoroark-hisui, kyogre-primal".dimmed());
+    println!("  {}", "1. POKEDEX LOOKUPS & FORM ANIMATIONS".yellow().bold());
     println!("    pokefact                            Random Pokemon (1/25 Shiny chance)");
-    println!("    pokefact <name>  |  -p <name>       Lookup by name (auto-fixes typos)");
+    println!("    pokefact <name/form> | -p <form>    Lookup any Pokemon or Mega/Gmax/Regional form");
     println!("    pokefact -i <id>                    Lookup by National Dex # (1-1025)");
-    println!("    Flags: -a (cry)  --animate (10s)  --infi (loop)  --all (full lore)  --export  -r (refresh)");
-    println!("    {}", "Ex: pokefact gengar -a   |   pokefact charizard --animate --infi".dimmed());
-    println!("\n  {}", "2. FULL-POWER VS & PLAYABLE RPG BATTLES".yellow().bold());
-    println!("    pokefact <p1> --vs <p2>             Unlimited AI vs AI battle to KO + VS banner");
-    println!("    pokefact <p1> --vs <p2> --animate   15s live animated fight (add --infi to loop)");
-    println!("    pokefact --battle <p1>              Ranked Random Battle (Grandmaster Opponent)");
-    println!("    pokefact --battle <p1> <p2>         Custom 1v1 / 6v6 team battle (--nomusic to mute)");
+    println!("    Flags: -a (cry)  --animate (10s)  --infi (loop)  --shiny  --all  --export  -r");
+    println!("    {}", "Ex: pokefact mewtwo-mega-x --animate --infi  |  pokefact gmax charizard --animate --shiny".dimmed());
+    println!("\n  {}", "2. FULL-POWER VS ANALYZER & PLAYABLE RPG BATTLES".yellow().bold());
+    println!("    pokefact <p1> --vs <p2>             Unlimited optimal AI vs AI battle + VS banner");
+    println!("    pokefact <p1> --vs <p2> --animate   Live battle + scrollable move log until Q/Ctrl+C");
+    println!("    pokefact --battle <p1>              Ranked Random Battle (Champion-tier Opponent)");
+    println!("    pokefact --battle <p1> <p2>         Custom 1v1/6v6 form battle (--nomusic, --shiny)");
     println!("    pokefact --dispstreak | --history   Show Ranked win streak & random battle log");
-    println!("    {}", "Ex: pokefact charizard --vs blastoise --animate   |   pokefact --battle lucario".dimmed());
+    println!("    {}", "Ex: pokefact mewtwo-mega-x --vs charizard-gmax --animate  |  pokefact --battle charizard-gmax".dimmed());
     println!("\n  {}", "3. COMPETITIVE TOOLS, PC BOX & EXTRAS".yellow().bold());
     println!("    pokefact --calc <p1> \"<move>\" <p2>  Lv.50 & Lv.100 damage & OHKO calculator");
     println!("    pokefact --type <t1> [t2]           Dual-type weakness & immunity chart");
@@ -753,6 +944,7 @@ fn main() {
     let force_refresh = args.iter().any(|a| a == "--refresh" || a == "-r");
     let do_catch = args.iter().any(|a| a == "--catch");
     let show_all = args.iter().any(|a| a == "--all");
+    let shiny_mode = args.iter().any(|a| a == "--shiny" || a == "-s");
     let do_infi = args.iter().any(|a| a == "--infi");
     let do_animate = do_infi || args.iter().any(|a| a == "--animate");
 
@@ -769,9 +961,12 @@ fn main() {
     if args.iter().any(|a| a == "--history" || a == "--battlelog") { battle::show_history(); return; }
     if let Some(pos) = args.iter().position(|a| a == "--battle" || a == "--fight") {
         let muted = args.iter().any(|a| a == "--nomusic" || a == "--mute");
-        let p1 = args.get(pos + 1).filter(|s| *s == "--box" || !s.starts_with('-')).map(|s| s.as_str());
-        let p2 = args.get(pos + 2).filter(|s| !s.starts_with('-')).map(|s| s.as_str());
-        battle::run_fight_mode(p1, p2, muted);
+        let rest: Vec<&str> = args[pos + 1..].iter()
+            .filter(|s| *s == "--box" || !s.starts_with('-'))
+            .map(|s| s.as_str()).collect();
+        let p1 = rest.first().copied();
+        let p2 = rest.get(1).copied();
+        battle::run_fight_mode(p1, p2, muted, shiny_mode);
         return;
     }
 
@@ -781,7 +976,7 @@ fn main() {
 
     if let Some(pos) = args.iter().position(|a| a == "--calc") {
         if pos + 3 < args.len() { modes::run_calc_mode(&args[pos + 1], &args[pos + 2], &args[pos + 3]); return; }
-        eprintln!("  {}", "Usage: pokefact --calc gengar \"shadow ball\" lucario".red()); return;
+        eprintln!("  {}", "Usage: pokefact --calc mewtwo-mega-x \"close combat\" charizard-gmax".red()); return;
     }
     if let Some(pos) = args.iter().position(|a| a == "--type") {
         let t_args: Vec<String> = args[pos + 1..].iter().take_while(|a| !a.starts_with('-')).cloned().collect();
@@ -797,34 +992,45 @@ fn main() {
         return;
     }
     if let Some(pos) = args.iter().position(|a| a == "--vs") {
-        if pos > 0 && pos + 1 < args.len() && !args[pos - 1].starts_with('-') && !args[pos + 1].starts_with('-') {
-            vs::run_vs_mode(&args[pos - 1], &args[pos + 1], play_audio, do_animate, do_infi);
+        let left: Vec<&str> = args[..pos].iter().filter(|a| !a.starts_with('-')).map(|s| s.as_str()).collect();
+        let right: Vec<&str> = args[pos + 1..].iter().filter(|a| !a.starts_with('-')).map(|s| s.as_str()).collect();
+        let (p1, p2) = if !left.is_empty() && !right.is_empty() {
+            (left.join("-"), right.join("-"))
+        } else if right.len() >= 2 {
+            (right[0].to_string(), right[1..].join("-"))
+        } else {
+            eprintln!("  {}", "Usage: pokefact <p1> --vs <p2> [--animate] [--infi] [--shiny] [-a]".red());
             return;
-        } else if pos + 2 < args.len() && !args[pos + 1].starts_with('-') && !args[pos + 2].starts_with('-') {
-            vs::run_vs_mode(&args[pos + 1], &args[pos + 2], play_audio, do_animate, do_infi);
-            return;
-        }
-        eprintln!("  {}", "Usage: pokefact <p1> --vs <p2> [--animate] [--infi] [-a]".red());
+        };
+        vs::run_vs_mode(&p1, &p2, play_audio, do_animate, do_infi, shiny_mode);
         return;
     }
 
-    let (mut query_opt, mut i) = (None, 0);
+    let (mut words, mut id_only, mut i) = (Vec::new(), None, 0);
     while i < args.len() {
         match args[i].as_str() {
             "-i" | "--id" => {
                 if let Some(v) = args.get(i + 1) {
-                    if v.chars().all(|c| c.is_ascii_digit()) { query_opt = Some(v.clone()); }
+                    if v.chars().all(|c| c.is_ascii_digit()) { id_only = Some(v.clone()); }
                     else { eprintln!("  -i expects a numeric National Dex ID."); std::process::exit(1); }
                     i += 2; continue;
                 }
             }
-            "-p" | "--pokemon" => { if let Some(v) = args.get(i + 1) { query_opt = Some(v.clone()); i += 2; continue; } }
+            "-p" | "--pokemon" => {
+                i += 1;
+                while i < args.len() && !args[i].starts_with('-') {
+                    words.push(args[i].clone());
+                    i += 1;
+                }
+                continue;
+            }
             s if s.starts_with('-') => {}
-            other => { if query_opt.is_none() { query_opt = Some(other.to_string()); } }
+            other => words.push(other.to_string()),
         }
         i += 1;
     }
 
+    let query_opt = id_only.or_else(|| if words.is_empty() { None } else { Some(words.join("-")) });
     let is_random = query_opt.is_none();
     let query = query_opt.unwrap_or_else(|| ((rand_seed() % 1025) + 1).to_string());
     if query.eq_ignore_ascii_case("missingno") || query == "0" { modes::trigger_missingno(); return; }
@@ -836,13 +1042,16 @@ fn main() {
 
     let Some(data) = fetch_pokemon(&query, force_refresh) else {
         pb.finish_and_clear();
-        eprintln!("  Pokemon '{}' not found.", query);
+        eprintln!("  Pokemon '{}' not found. Tip: check forms with 'pokefact <name>' first.", query);
         std::process::exit(1);
     };
     pb.finish_and_clear();
 
-    if do_animate { graphics::play_animated_sprite(&data, do_infi); }
-    else { display_pokemon(&data, is_random && (rand_seed() % 25 == 0), if show_all { 200 } else { 25 }, play_audio, true); }
+    if do_animate {
+        graphics::play_animated_sprite(&data, do_infi, shiny_mode);
+    } else {
+        display_pokemon(&data, shiny_mode || (is_random && rand_seed() % 25 == 0), if show_all { 200 } else { 25 }, play_audio, true);
+    }
 
     if do_export { graphics::export_pokemon_card(&data, export_dest.as_deref()); }
     if do_catch { modes::catch_pokemon(&data); }
