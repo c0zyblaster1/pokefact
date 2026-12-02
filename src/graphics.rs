@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Cursor, Write};
 use std::path::PathBuf;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -13,6 +14,17 @@ use image::{imageops::FilterType, AnimationDecoder, DynamicImage, GenericImageVi
 use serde_json::Value;
 
 use crate::{center_str, fetch_bytes, showdown_slug, term_width, theme_for_types, Rgb, Theme};
+
+fn current_term_dims() -> (usize, usize) {
+    crossterm::terminal::size()
+        .map(|(w, h)| ((w as usize).max(20), (h as usize).max(12)))
+        .or_else(|_| {
+            terminal_size::terminal_size()
+                .map(|(terminal_size::Width(w), terminal_size::Height(h))| ((w as usize).max(20), (h as usize).max(12)))
+                .ok_or(())
+        })
+        .unwrap_or((80, 24))
+}
 
 fn crop_transparent(img: &DynamicImage) -> DynamicImage {
     let (w, h) = img.dimensions();
@@ -49,8 +61,9 @@ pub fn resize_hq(img: &DynamicImage, target_w: u32, target_h: u32) -> DynamicIma
             p[3],
         ]));
     }
-    let resized = DynamicImage::ImageRgba8(pm).resize_exact(tw, th, FilterType::Triangle).to_rgba8();
-    let boost = |v: u32| -> u8 { ((v as f32 - 128.0) * 1.08 + 128.0).clamp(0.0, 255.0).round() as u8 };
+    let filter = if tw >= 54 { FilterType::CatmullRom } else { FilterType::Triangle };
+    let resized = DynamicImage::ImageRgba8(pm).resize_exact(tw, th, filter).to_rgba8();
+    let boost = |v: u32| -> u8 { ((v as f32 - 128.0) * 1.10 + 128.0).clamp(0.0, 255.0).round() as u8 };
 
     let mut out = RgbaImage::new(tw, th);
     for (x, y, p) in resized.enumerate_pixels() {
@@ -189,13 +202,43 @@ pub fn fetch_animated_form_frames(data: &Value, back: bool, shiny: bool, max_fra
     vec![]
 }
 
+pub fn vs_emblem(max_w: usize, max_h: usize) -> (usize, Vec<&'static str>) {
+    if max_w >= 17 && max_h >= 11 {
+        (15, vec![
+            "██   ██  ██████",
+            "██   ██ ██     ",
+            "██   ██ ██     ",
+            "██   ██  █████ ",
+            " ██ ██       ██",
+            "  ███        ██",
+            "   █    ██████ ",
+        ])
+    } else if max_w >= 13 && max_h >= 7 {
+        (11, vec![
+            "█   █ █████",
+            "█   █ █    ",
+            "█   █ █████",
+            " █ █      █",
+            "  █   █████",
+        ])
+    } else if max_w >= 10 && max_h >= 3 {
+        (10, vec![
+            "█   █ █▀▀▀",
+            "▀▄ ▄▀ ▀▀▀█",
+            " ▀▄▀  ▄▄▄█",
+        ])
+    } else {
+        (6, vec!["◄ VS ►"])
+    }
+}
+
 pub fn print_sprite_grid(sprites: &[(String, usize, Vec<String>)], theme: Theme) {
     if sprites.is_empty() { return; }
     let tw = term_width();
     let max_sprite_w = sprites.iter().map(|(l, w, _)| (*w).max(l.chars().count())).max().unwrap_or(32);
     let cell_w = max_sprite_w.min(tw.saturating_sub(4)).max(24);
-    let gap = 4;
-    let cols = ((tw.saturating_sub(2)) / (cell_w + gap)).max(1);
+    let gap = if tw >= 120 { 6 } else { 4 };
+    let cols = ((tw.saturating_sub(4)) / (cell_w + gap)).max(1);
 
     if cols == 1 {
         for (i, (label, sw, lines)) in sprites.iter().enumerate() {
@@ -209,23 +252,26 @@ pub fn print_sprite_grid(sprites: &[(String, usize, Vec<String>)], theme: Theme)
     }
 
     for chunk in sprites.chunks(cols) {
-        print!("  ");
+        let row_w = chunk.len() * cell_w + chunk.len().saturating_sub(1) * gap;
+        let margin = " ".repeat(tw.saturating_sub(row_w) / 2);
+        print!("{}", margin);
         for (i, (label, _, _)) in chunk.iter().enumerate() {
             let c = if i % 2 == 0 { theme.primary } else { theme.secondary };
-            print!("{}{}", center_str(label, cell_w).truecolor(c.0, c.1, c.2).bold(), " ".repeat(gap));
+            print!("{}", center_str(label, cell_w).truecolor(c.0, c.1, c.2).bold());
+            if i + 1 < chunk.len() { print!("{}", " ".repeat(gap)); }
         }
         println!("\n");
         let max_h = chunk.iter().map(|(_, _, lines)| lines.len()).max().unwrap_or(0);
         for row_i in 0..max_h {
-            print!("  ");
-            for (_, sw, lines) in chunk {
+            print!("{}", margin);
+            for (ci, (_, sw, lines)) in chunk.iter().enumerate() {
                 let top_pad = max_h - lines.len();
                 if row_i < top_pad { print!("{}", " ".repeat(cell_w)); }
                 else {
                     let lp = (cell_w.saturating_sub(*sw)) / 2;
                     print!("{}{}{}", " ".repeat(lp), lines[row_i - top_pad], " ".repeat(cell_w.saturating_sub(*sw + lp)));
                 }
-                print!("{}", " ".repeat(gap));
+                if ci + 1 < chunk.len() { print!("{}", " ".repeat(gap)); }
             }
             println!();
         }
@@ -239,13 +285,15 @@ pub fn print_vs_sprites(
 ) {
     let tw = term_width();
     let gold = (255, 215, 70);
-    let vs_badge = [" █   █ ████ ", " █   █ █    ", "  █ █  ████ ", "  █ █     █ ", "   █   ████ "];
-    let vs_w = 12usize;
     let cell1 = w1.max(l1.chars().count()).max(18);
     let cell2 = w2.max(l2.chars().count()).max(18);
+    let max_sp_h = lines1.len().max(lines2.len());
+    let avail_mid = tw.saturating_sub(cell1 + cell2 + 6);
+    let (vs_w, vs_badge) = vs_emblem(avail_mid, max_sp_h);
 
-    if cell1 + cell2 + vs_w + 8 <= tw {
-        let margin = " ".repeat(tw.saturating_sub(cell1 + vs_w + cell2 + 4) / 2);
+    if cell1 + cell2 + vs_w + 6 <= tw {
+        let total_w = cell1 + vs_w + cell2 + 4;
+        let margin = " ".repeat(tw.saturating_sub(total_w) / 2);
         println!(
             "{}{}  {}  {}\n",
             margin,
@@ -253,7 +301,7 @@ pub fn print_vs_sprites(
             " ".repeat(vs_w),
             center_str(l2, cell2).truecolor(c2.0, c2.1, c2.2).bold()
         );
-        let max_h = lines1.len().max(lines2.len()).max(vs_badge.len());
+        let max_h = max_sp_h.max(vs_badge.len());
         let vs_start = (max_h.saturating_sub(vs_badge.len())) / 2;
         for r in 0..max_h {
             let (p1_top, p2_top) = (max_h - lines1.len(), max_h - lines2.len());
@@ -272,23 +320,18 @@ pub fn print_vs_sprites(
         }
         println!();
     } else {
+        let (_, stack_badge) = vs_emblem(tw.saturating_sub(4), 7);
         println!("{}\n", center_str(l1, tw).truecolor(c1.0, c1.1, c1.2).bold());
         let lp1 = " ".repeat(tw.saturating_sub(w1) / 2);
         for l in lines1 { println!("{}{}", lp1, l); }
         println!();
-        let side = "━".repeat(tw.saturating_sub(18) / 2);
-        println!("{}", center_str(&format!("{}  V S  {}", side, side), tw).truecolor(gold.0, gold.1, gold.2).bold());
-        for row in vs_badge { println!("{}", center_str(row, tw).truecolor(gold.0, gold.1, gold.2).bold()); }
+        for row in stack_badge { println!("{}", center_str(row, tw).truecolor(gold.0, gold.1, gold.2).bold()); }
         println!();
         println!("{}\n", center_str(l2, tw).truecolor(c2.0, c2.1, c2.2).bold());
         let lp2 = " ".repeat(tw.saturating_sub(w2) / 2);
         for l in lines2 { println!("{}{}", lp2, l); }
         println!();
     }
-}
-
-fn current_term_dims() -> (usize, usize) {
-    crossterm::terminal::size().map(|(w, h)| (w as usize, h as usize)).unwrap_or((80, 24))
 }
 
 struct AnimGuard { used_stty: bool }
@@ -343,9 +386,10 @@ pub fn play_animated_sprite(data: &Value, infinite: bool, shiny: bool) {
     let header_txt = if infinite { format!("{}{} (INFINITE | Q or Ctrl+C)", name, shiny_lbl) } else { format!("{}{} (10s | Q or Ctrl+C)", name, shiny_lbl) };
 
     let build_for_size = |tw: usize, th: usize| -> (Vec<(Vec<String>, u64)>, String, usize, String) {
-        let max_cols = tw.saturating_sub(2).clamp(16, 110) as u32;
-        let max_px_h = th.saturating_sub(4).clamp(8, 56) as u32 * 2;
-        let scale = (max_cols as f32 / crop_w.max(1) as f32).min(max_px_h as f32 / crop_h.max(1) as f32).min(1.0);
+        let max_cols = tw.saturating_sub(4).clamp(16, 160) as u32;
+        let max_px_h = th.saturating_sub(4).clamp(8, 76) as u32 * 2;
+        let max_upscale = if tw >= 120 && th >= 32 { 2.5f32 } else if tw >= 85 && th >= 26 { 1.75 } else { 1.15 };
+        let scale = (max_cols as f32 / crop_w.max(1) as f32).min(max_px_h as f32 / crop_h.max(1) as f32).min(max_upscale);
         let (target_w, target_h) = (((crop_w as f32 * scale).round() as u32).clamp(2, max_cols), ((crop_h as f32 * scale).round() as u32).clamp(2, max_px_h));
         let rendered: Vec<(Vec<String>, u64)> = cropped_frames.iter().map(|(img, d)| {
             let (_, lines) = render_image_halfblock(&resize_hq(img, target_w, target_h), false);
@@ -375,7 +419,7 @@ pub fn play_animated_sprite(data: &Value, infinite: bool, shiny: bool) {
         }
         let (lines, delay) = &rendered[idx % rendered.len()];
         let bob = if is_single && ((start.elapsed().as_millis() / 420) % 2 == 1) { 1usize } else { 0 };
-        let mut buf = String::with_capacity(8192);
+        let mut buf = String::with_capacity(12288);
         buf.push_str("\x1b[?2026h\x1b[H");
         buf.push_str(&header_line);
         buf.push_str("\x1b[K\r\n");
@@ -411,14 +455,42 @@ pub fn render_hd_artwork(data: &Value) -> bool {
         || term_prog.contains("iterm") || term_prog.contains("mintty");
     if !is_kitty && !is_sixel { return false; }
 
-    let url = data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("");
-    let Some(bytes) = fetch_bytes(url) else { return false; };
-    let Ok(img) = image::load_from_memory(&bytes) else { return false; };
+    let (tw, th) = current_term_dims();
+    let u_norm = data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("").to_string();
+    let u_shiny = if tw >= 100 {
+        data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| data["shiny_sprite"].as_str()).unwrap_or("").to_string()
+    } else { String::new() };
+
+    let (b1, b2) = thread::scope(|s| {
+        let h1 = s.spawn(|| fetch_bytes(&u_norm));
+        let h2 = s.spawn(|| if u_shiny.is_empty() || u_shiny == u_norm { None } else { fetch_bytes(&u_shiny) });
+        (h1.join().ok().flatten(), h2.join().ok().flatten())
+    });
+
+    let Some(bytes1) = b1 else { return false; };
+    let Ok(img1) = image::load_from_memory(&bytes1) else { return false; };
+    let img2_opt = b2.and_then(|b| image::load_from_memory(&b).ok());
+
+    let unit_px = if is_kitty { ((th as u32) * 12).clamp(320, 440) } else { ((th as u32) * 10).clamp(260, 360) };
+    let final_rgba: RgbaImage = if let Some(img2) = img2_opt {
+        let r1 = img1.resize(unit_px, unit_px, FilterType::Lanczos3).to_rgba8();
+        let r2 = img2.resize(unit_px, unit_px, FilterType::Lanczos3).to_rgba8();
+        let gap = 40u32;
+        let ch = r1.height().max(r2.height());
+        let cw = r1.width() + gap + r2.width();
+        let mut comp = RgbaImage::from_pixel(cw, ch, Rgba([0, 0, 0, 0]));
+        let (y1, y2) = ((ch - r1.height()) / 2, (ch - r2.height()) / 2);
+        for (x, y, p) in r1.enumerate_pixels() { if p[3] > 20 { comp.put_pixel(x, y1 + y, *p); } }
+        let ox2 = r1.width() + gap;
+        for (x, y, p) in r2.enumerate_pixels() { if p[3] > 20 { comp.put_pixel(ox2 + x, y2 + y, *p); } }
+        comp
+    } else {
+        img1.resize(unit_px, unit_px, FilterType::Lanczos3).to_rgba8()
+    };
 
     if is_kitty {
-        let resized = img.resize(360, 360, FilterType::Lanczos3);
         let mut png_buf = Vec::new();
-        if resized.write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png).is_ok() {
+        if DynamicImage::ImageRgba8(final_rgba.clone()).write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png).is_ok() {
             let b64 = STANDARD.encode(&png_buf);
             let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
             for (i, chunk) in chunks.iter().enumerate() {
@@ -433,8 +505,7 @@ pub fn render_hd_artwork(data: &Value) -> bool {
     }
 
     if is_sixel {
-        let resized = img.resize(300, 300, FilterType::Lanczos3).to_rgba8();
-        let (w, h) = resized.dimensions();
+        let (w, h) = final_rgba.dimensions();
         let mut out = String::with_capacity((w * h) as usize);
         out.push_str("\x1bPq");
         for r in 0..6u32 { for g in 0..6u32 { for b in 0..6u32 { out.push_str(&format!("#{};2;{};{};{}", r * 36 + g * 6 + b, r * 20, g * 20, b * 20)); } } }
@@ -446,7 +517,7 @@ pub fn render_hd_artwork(data: &Value) -> bool {
                 for bit in 0..6u32 {
                     let y = band_y + bit;
                     if y >= h { break; }
-                    let p = resized.get_pixel(x, y);
+                    let p = final_rgba.get_pixel(x, y);
                     if p[3] < 40 { continue; }
                     let idx = (((p[0] as u32 * 5 + 127) / 255) * 36 + ((p[1] as u32 * 5 + 127) / 255) * 6 + ((p[2] as u32 * 5 + 127) / 255)) as usize;
                     masks[idx] |= 1 << bit;
