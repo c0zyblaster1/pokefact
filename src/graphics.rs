@@ -2,18 +2,17 @@ use std::env;
 use std::fs;
 use std::io::{self, Cursor, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colored::*;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use image::codecs::gif::GifDecoder;
 use image::{imageops::FilterType, AnimationDecoder, DynamicImage, GenericImageView, Rgba, RgbaImage};
 use serde_json::Value;
 
-use crate::{center_str, fetch_bytes, term_width, theme_for_types, Rgb, Theme};
+use crate::{center_str, fetch_bytes, showdown_slug, term_width, theme_for_types, Rgb, Theme};
 
 fn crop_transparent(img: &DynamicImage) -> DynamicImage {
     let (w, h) = img.dimensions();
@@ -35,14 +34,9 @@ fn crop_transparent(img: &DynamicImage) -> DynamicImage {
 
 pub fn resize_hq(img: &DynamicImage, target_w: u32, target_h: u32) -> DynamicImage {
     let (cw, ch) = img.dimensions();
-    let tw = target_w.max(2);
-    let th = target_h.max(2);
-    if tw == cw && th == ch {
-        return img.clone();
-    }
-    if cw <= 128 && ch <= 128 {
-        return img.resize_exact(tw, th, FilterType::Nearest);
-    }
+    let (tw, th) = (target_w.max(2), target_h.max(2));
+    if tw == cw && th == ch { return img.clone(); }
+    if cw <= 128 && ch <= 128 { return img.resize_exact(tw, th, FilterType::Nearest); }
 
     let rgba = img.to_rgba8();
     let mut pm = RgbaImage::new(cw, ch);
@@ -55,11 +49,7 @@ pub fn resize_hq(img: &DynamicImage, target_w: u32, target_h: u32) -> DynamicIma
             p[3],
         ]));
     }
-
-    let resized = DynamicImage::ImageRgba8(pm)
-        .resize_exact(tw, th, FilterType::Triangle)
-        .to_rgba8();
-
+    let resized = DynamicImage::ImageRgba8(pm).resize_exact(tw, th, FilterType::Triangle).to_rgba8();
     let boost = |v: u32| -> u8 { ((v as f32 - 128.0) * 1.08 + 128.0).clamp(0.0, 255.0).round() as u8 };
 
     let mut out = RgbaImage::new(tw, th);
@@ -80,7 +70,6 @@ pub fn resize_hq(img: &DynamicImage, target_w: u32, target_h: u32) -> DynamicIma
 pub fn render_image_halfblock(img: &DynamicImage, silhouette: bool) -> (usize, Vec<String>) {
     let (fw, fh) = img.dimensions();
     let mut rows = Vec::with_capacity(((fh + 1) / 2) as usize);
-
     for y in (0..fh).step_by(2) {
         let mut line = String::new();
         for x in 0..fw {
@@ -88,15 +77,11 @@ pub fn render_image_halfblock(img: &DynamicImage, silhouette: bool) -> (usize, V
             let bot = if y + 1 < fh { img.get_pixel(x, y + 1) } else { Rgba([0, 0, 0, 0]) };
             let (tr, tg, tb) = if silhouette { (45, 52, 70) } else { (top[0], top[1], top[2]) };
             let (br, bg, bb) = if silhouette { (45, 52, 70) } else { (bot[0], bot[1], bot[2]) };
-
             match (top[3] >= 45, bot[3] >= 45) {
                 (false, false) => line.push(' '),
                 (true, false) => line.push_str(&format!("\x1b[38;2;{};{};{}m▀\x1b[0m", tr, tg, tb)),
                 (false, true) => line.push_str(&format!("\x1b[38;2;{};{};{}m▄\x1b[0m", br, bg, bb)),
-                (true, true) => line.push_str(&format!(
-                    "\x1b[38;2;{};{};{};48;2;{};{};{}m▀\x1b[0m",
-                    tr, tg, tb, br, bg, bb
-                )),
+                (true, true) => line.push_str(&format!("\x1b[38;2;{};{};{};48;2;{};{};{}m▀\x1b[0m", tr, tg, tb, br, bg, bb)),
             }
         }
         rows.push(line);
@@ -128,35 +113,22 @@ pub fn decode_gif_hq(bytes: &[u8], max_frames: usize) -> Vec<(DynamicImage, u64)
     if let Ok(decoder) = GifDecoder::new(Cursor::new(bytes)) {
         if let Ok(frames) = decoder.into_frames().collect_frames() {
             if !frames.is_empty() {
-                let total = frames.len();
-                let take = total.min(max_frames.max(1));
-                let delays: Vec<u64> = frames
-                    .iter()
-                    .map(|f| {
-                        let (num, den) = f.delay().numer_denom_ms();
-                        if den == 0 || num == 0 {
-                            60
-                        } else {
-                            ((num / den) as u64).clamp(30, 200)
-                        }
-                    })
-                    .collect();
-                let mut raw = Vec::with_capacity(take);
+                let step = (frames.len() / max_frames.max(1)).max(1);
+                let mut raw = Vec::new();
                 let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0u32, 0u32);
-                for k in 0..take {
-                    let start_i = k * total / take;
-                    let end_i = ((k + 1) * total / take).max(start_i + 1).min(total);
-                    let dur: u64 = delays[start_i..end_i].iter().sum::<u64>().clamp(55, 280);
-                    let dyn_img = DynamicImage::ImageRgba8(frames[start_i].buffer().clone());
+                for (i, f) in frames.into_iter().enumerate() {
+                    if i % step != 0 { continue; }
+                    let (num, den) = f.delay().numer_denom_ms();
+                    let delay = if den == 0 { 80 } else { ((num / den) as u64).clamp(45, 190) };
+                    let dyn_img = DynamicImage::ImageRgba8(f.into_buffer());
                     for (x, y, p) in dyn_img.pixels() {
                         if p[3] > 20 {
-                            min_x = min_x.min(x);
-                            min_y = min_y.min(y);
-                            max_x = max_x.max(x);
-                            max_y = max_y.max(y);
+                            min_x = min_x.min(x); min_y = min_y.min(y);
+                            max_x = max_x.max(x); max_y = max_y.max(y);
                         }
                     }
-                    raw.push((dyn_img, dur));
+                    raw.push((dyn_img, delay));
+                    if raw.len() >= max_frames { break; }
                 }
                 if !raw.is_empty() {
                     let (cx, cy, cw, ch) = if max_x >= min_x && max_y >= min_y {
@@ -171,7 +143,48 @@ pub fn decode_gif_hq(bytes: &[u8], max_frames: usize) -> Vec<(DynamicImage, u64)
         }
     }
     if let Ok(img) = image::load_from_memory(bytes) {
-        return vec![(crop_transparent(&img), 120)];
+        return vec![(crop_transparent(&img), 160)];
+    }
+    vec![]
+}
+
+pub fn fetch_animated_form_frames(data: &Value, back: bool, shiny: bool, max_frames: usize) -> Vec<(DynamicImage, u64)> {
+    let raw_slug = data["raw_slug"].as_str().filter(|s| !s.is_empty()).or_else(|| data["name"].as_str()).unwrap_or("");
+    let sd = showdown_slug(raw_slug);
+    let form_id = data["form_id"].as_i64().unwrap_or(data["id"].as_i64().unwrap_or(0));
+
+    let mut urls: Vec<String> = Vec::new();
+    if back {
+        if shiny {
+            urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5ani-back-shiny/{}.gif", sd));
+            urls.push(format!("https://play.pokemonshowdown.com/sprites/ani-back-shiny/{}.gif", sd));
+            urls.push(format!("https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/shiny/{}.png", form_id));
+        } else {
+            urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5ani-back/{}.gif", sd));
+            urls.push(format!("https://play.pokemonshowdown.com/sprites/ani-back/{}.gif", sd));
+            urls.push(format!("https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/{}.png", form_id));
+        }
+    }
+    if shiny {
+        urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5ani-shiny/{}.gif", sd));
+        urls.push(format!("https://play.pokemonshowdown.com/sprites/ani-shiny/{}.gif", sd));
+        if let Some(u) = data["shiny_sprite"].as_str().filter(|s| !s.is_empty()) { urls.push(u.to_string()); }
+        if let Some(u) = data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()) { urls.push(u.to_string()); }
+    } else {
+        if !back {
+            if let Some(u) = data["animated_sprite"].as_str().filter(|s| !s.is_empty()) { urls.push(u.to_string()); }
+        }
+        urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5ani/{}.gif", sd));
+        urls.push(format!("https://play.pokemonshowdown.com/sprites/ani/{}.gif", sd));
+        if let Some(u) = data["normal_sprite"].as_str().filter(|s| !s.is_empty()) { urls.push(u.to_string()); }
+        if let Some(u) = data["hd_artwork"].as_str().filter(|s| !s.is_empty()) { urls.push(u.to_string()); }
+    }
+
+    for url in urls {
+        if let Some(bytes) = fetch_bytes(&url) {
+            let frames = decode_gif_hq(&bytes, max_frames);
+            if !frames.is_empty() { return frames; }
+        }
     }
     vec![]
 }
@@ -207,12 +220,10 @@ pub fn print_sprite_grid(sprites: &[(String, usize, Vec<String>)], theme: Theme)
             print!("  ");
             for (_, sw, lines) in chunk {
                 let top_pad = max_h - lines.len();
-                if row_i < top_pad {
-                    print!("{}", " ".repeat(cell_w));
-                } else {
+                if row_i < top_pad { print!("{}", " ".repeat(cell_w)); }
+                else {
                     let lp = (cell_w.saturating_sub(*sw)) / 2;
-                    let rp = cell_w.saturating_sub(*sw + lp);
-                    print!("{}{}{}", " ".repeat(lp), lines[row_i - top_pad], " ".repeat(rp));
+                    print!("{}{}{}", " ".repeat(lp), lines[row_i - top_pad], " ".repeat(cell_w.saturating_sub(*sw + lp)));
                 }
                 print!("{}", " ".repeat(gap));
             }
@@ -245,8 +256,7 @@ pub fn print_vs_sprites(
         let max_h = lines1.len().max(lines2.len()).max(vs_badge.len());
         let vs_start = (max_h.saturating_sub(vs_badge.len())) / 2;
         for r in 0..max_h {
-            let p1_top = max_h - lines1.len();
-            let p2_top = max_h - lines2.len();
+            let (p1_top, p2_top) = (max_h - lines1.len(), max_h - lines2.len());
             let s1 = if r < p1_top { " ".repeat(cell1) } else {
                 let lp = (cell1.saturating_sub(w1)) / 2;
                 format!("{}{}{}", " ".repeat(lp), lines1[r - p1_top], " ".repeat(cell1.saturating_sub(w1 + lp)))
@@ -278,108 +288,127 @@ pub fn print_vs_sprites(
 }
 
 fn current_term_dims() -> (usize, usize) {
-    terminal_size::terminal_size()
-        .map(|(terminal_size::Width(w), terminal_size::Height(h))| (w as usize, h as usize))
-        .unwrap_or((80, 24))
+    crossterm::terminal::size().map(|(w, h)| (w as usize, h as usize)).unwrap_or((80, 24))
 }
 
-pub fn play_animated_sprite(data: &Value, infinite: bool) {
-    let name = data["name"].as_str().unwrap_or("UNKNOWN");
-    let slug: String = name.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
-    let gif_bytes = fetch_bytes(data["animated_sprite"].as_str().unwrap_or(""))
-        .or_else(|| fetch_bytes(&format!("https://play.pokemonshowdown.com/sprites/gen5ani/{}.gif", slug)))
-        .or_else(|| fetch_bytes(&format!("https://play.pokemonshowdown.com/sprites/ani/{}.gif", slug)));
-    let Some(bytes) = gif_bytes else {
-        eprintln!("  {}", "No animated sprite available for this Pokemon.".yellow());
-        return;
-    };
+struct AnimGuard { used_stty: bool }
 
-    let cropped_frames = decode_gif_hq(&bytes, 60);
+impl AnimGuard {
+    fn enter() -> Self {
+        let mut used_stty = false;
+        if enable_raw_mode().is_err() {
+            #[cfg(unix)]
+            {
+                use std::process::{Command, Stdio};
+                used_stty = Command::new("stty").args(["-icanon", "-echo", "min", "1", "time", "0"])
+                    .stdin(Stdio::inherit()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .status().map(|s| s.success()).unwrap_or(false);
+            }
+        }
+        let mut out = io::stdout();
+        let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J");
+        let _ = out.flush();
+        Self { used_stty }
+    }
+}
+
+impl Drop for AnimGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        if self.used_stty {
+            #[cfg(unix)]
+            {
+                use std::process::{Command, Stdio};
+                let _ = Command::new("stty").arg("sane").stdin(Stdio::inherit()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+        }
+        let mut out = io::stdout();
+        let _ = write!(out, "\x1b[?25h\x1b[?1049l");
+        let _ = out.flush();
+    }
+}
+
+pub fn play_animated_sprite(data: &Value, infinite: bool, shiny: bool) {
+    let name = data["name"].as_str().unwrap_or("UNKNOWN");
+    let cropped_frames = fetch_animated_form_frames(data, false, shiny, 60);
     if cropped_frames.is_empty() {
-        eprintln!("  {}", "Failed to decode animated GIF.".red());
+        eprintln!("  {}", "No sprite available for this Pokemon form.".yellow());
         return;
     }
 
     let types: Vec<String> = data["types"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
-    let theme = theme_for_types(&types);
+    let theme = if shiny { Theme { primary: (255, 215, 70), secondary: (255, 120, 220) } } else { theme_for_types(&types) };
     let (crop_w, crop_h) = cropped_frames[0].0.dimensions();
-    let header_txt = if infinite { format!("{} (INFINITE | Ctrl+C to stop)", name) } else { format!("{} (10s | Ctrl+C to stop)", name) };
+    let shiny_lbl = if shiny { " [SHINY]" } else { "" };
+    let header_txt = if infinite { format!("{}{} (INFINITE | Q or Ctrl+C)", name, shiny_lbl) } else { format!("{}{} (10s | Q or Ctrl+C)", name, shiny_lbl) };
 
     let build_for_size = |tw: usize, th: usize| -> (Vec<(Vec<String>, u64)>, String, usize, String) {
         let max_cols = tw.saturating_sub(2).clamp(16, 110) as u32;
-        let max_px_h = th.saturating_sub(3).clamp(8, 56) as u32 * 2;
+        let max_px_h = th.saturating_sub(4).clamp(8, 56) as u32 * 2;
         let scale = (max_cols as f32 / crop_w.max(1) as f32).min(max_px_h as f32 / crop_h.max(1) as f32).min(1.0);
-        let target_w = ((crop_w as f32 * scale).round() as u32).clamp(2, max_cols);
-        let target_h = ((crop_h as f32 * scale).round() as u32).clamp(2, max_px_h);
+        let (target_w, target_h) = (((crop_w as f32 * scale).round() as u32).clamp(2, max_cols), ((crop_h as f32 * scale).round() as u32).clamp(2, max_px_h));
         let rendered: Vec<(Vec<String>, u64)> = cropped_frames.iter().map(|(img, d)| {
             let (_, lines) = render_image_halfblock(&resize_hq(img, target_w, target_h), false);
             (lines, *d)
         }).collect();
         let sprite_rows = rendered.first().map(|(l, _)| l.len()).unwrap_or(0);
         let left_pad = " ".repeat(tw.saturating_sub(target_w as usize) / 2);
-        let top_pad = th.saturating_sub(sprite_rows + 3) / 2;
+        let top_pad = th.saturating_sub(sprite_rows + 4) / 2;
         let header_line = center_str(&header_txt, tw).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold().to_string();
         (rendered, left_pad, top_pad, header_line)
     };
 
     let (mut tw, mut th) = current_term_dims();
     let (mut rendered, mut left_pad, mut top_pad, mut header_line) = build_for_size(tw, th);
-    let running = Arc::new(AtomicBool::new(true));
-    let r_clone = Arc::clone(&running);
-    let _ = ctrlc::set_handler(move || { r_clone.store(false, Ordering::SeqCst); });
-
+    let _guard = AnimGuard::enter();
     let mut stdout = io::stdout();
-    let _ = write!(stdout, "\x1b[?1049h\x1b[?25l\x1b[2J");
-    let _ = stdout.flush();
 
-    let start = Instant::now();
-    let limit = Duration::from_secs(10);
+    let (start, limit, is_single) = (Instant::now(), Duration::from_secs(10), rendered.len() == 1);
     let mut idx = 0usize;
 
-    while running.load(Ordering::SeqCst) {
+    'anim: loop {
         if !infinite && start.elapsed() >= limit { break; }
         let (cur_tw, cur_th) = current_term_dims();
         if cur_tw != tw || cur_th != th {
             tw = cur_tw; th = cur_th;
             (rendered, left_pad, top_pad, header_line) = build_for_size(tw, th);
         }
-        let (lines, delay) = &rendered[idx];
+        let (lines, delay) = &rendered[idx % rendered.len()];
+        let bob = if is_single && ((start.elapsed().as_millis() / 420) % 2 == 1) { 1usize } else { 0 };
         let mut buf = String::with_capacity(8192);
-        buf.push_str("\x1b[H");
+        buf.push_str("\x1b[?2026h\x1b[H");
         buf.push_str(&header_line);
-        buf.push_str("\x1b[K\n");
-        for _ in 0..top_pad { buf.push_str("\x1b[K\n"); }
-        for line in lines { buf.push_str(&left_pad); buf.push_str(line); buf.push_str("\x1b[K\n"); }
-        buf.push_str("\x1b[J");
+        buf.push_str("\x1b[K\r\n");
+        for _ in 0..top_pad.saturating_sub(bob) { buf.push_str("\x1b[K\r\n"); }
+        for line in lines { buf.push_str(&left_pad); buf.push_str(line); buf.push_str("\x1b[K\r\n"); }
+        buf.push_str("\x1b[J\x1b[?2026l");
         let _ = stdout.write_all(buf.as_bytes());
         let _ = stdout.flush();
 
         let frame_start = Instant::now();
-        let frame_dur = Duration::from_millis(*delay);
-        while running.load(Ordering::SeqCst) && frame_start.elapsed() < frame_dur {
-            if !infinite && start.elapsed() >= limit { break; }
-            thread::sleep(Duration::from_millis(12));
+        let frame_dur = Duration::from_millis(if is_single { 120 } else { *delay });
+        while frame_start.elapsed() < frame_dur {
+            if !infinite && start.elapsed() >= limit { break 'anim; }
+            if event::poll(Duration::from_millis(16)).unwrap_or(false) {
+                if let Ok(Event::Key(k)) = event::read() {
+                    if k.kind == KeyEventKind::Press
+                        && ((k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')))
+                            || matches!(k.code, KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc))
+                    { break 'anim; }
+                }
+            }
         }
-        idx = (idx + 1) % rendered.len();
+        idx = idx.wrapping_add(1);
     }
-
-    let _ = write!(stdout, "\x1b[?25h\x1b[?1049l");
-    let _ = stdout.flush();
 }
 
 pub fn render_hd_artwork(data: &Value) -> bool {
     let term = env::var("TERM").unwrap_or_default().to_lowercase();
     let term_prog = env::var("TERM_PROGRAM").unwrap_or_default().to_lowercase();
-    let is_kitty = env::var("KITTY_WINDOW_ID").is_ok()
-        || env::var("WEZTERM_EXECUTABLE").is_ok()
-        || term.contains("kitty")
-        || term_prog.contains("wezterm")
-        || term_prog.contains("ghostty");
-    let is_sixel = env::var("WT_SESSION").is_ok()
-        || term.contains("sixel")
-        || term.contains("foot")
-        || term_prog.contains("iterm")
-        || term_prog.contains("mintty");
+    let is_kitty = env::var("KITTY_WINDOW_ID").is_ok() || env::var("WEZTERM_EXECUTABLE").is_ok()
+        || term.contains("kitty") || term_prog.contains("wezterm") || term_prog.contains("ghostty");
+    let is_sixel = env::var("WT_SESSION").is_ok() || term.contains("sixel") || term.contains("foot")
+        || term_prog.contains("iterm") || term_prog.contains("mintty");
     if !is_kitty && !is_sixel { return false; }
 
     let url = data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("");
@@ -408,13 +437,7 @@ pub fn render_hd_artwork(data: &Value) -> bool {
         let (w, h) = resized.dimensions();
         let mut out = String::with_capacity((w * h) as usize);
         out.push_str("\x1bPq");
-        for r in 0..6u32 {
-            for g in 0..6u32 {
-                for b in 0..6u32 {
-                    out.push_str(&format!("#{};2;{};{};{}", r * 36 + g * 6 + b, r * 20, g * 20, b * 20));
-                }
-            }
-        }
+        for r in 0..6u32 { for g in 0..6u32 { for b in 0..6u32 { out.push_str(&format!("#{};2;{};{};{}", r * 36 + g * 6 + b, r * 20, g * 20, b * 20)); } } }
         for band_y in (0..h).step_by(6) {
             let mut used = [false; 216];
             let mut rows: Vec<Vec<(u32, u8)>> = vec![Vec::new(); 216];
@@ -485,12 +508,10 @@ fn draw_text(img: &mut RgbaImage, text: &str, x: u32, y: u32, scale: u32, col: R
         for (ry, &bits) in glyph_5x7(ch).iter().enumerate() {
             for rx in 0..5u32 {
                 if (bits >> (4 - rx)) & 1 == 1 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            let (px, py) = (cx + rx * scale + sx, y + (ry as u32) * scale + sy);
-                            if px < img.width() && py < img.height() { img.put_pixel(px, py, rgba); }
-                        }
-                    }
+                    for sy in 0..scale { for sx in 0..scale {
+                        let (px, py) = (cx + rx * scale + sx, y + (ry as u32) * scale + sy);
+                        if px < img.width() && py < img.height() { img.put_pixel(px, py, rgba); }
+                    }}
                 }
             }
         }
@@ -500,15 +521,11 @@ fn draw_text(img: &mut RgbaImage, text: &str, x: u32, y: u32, scale: u32, col: R
 
 fn fill_rect(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, col: Rgb) {
     let rgba = Rgba([col.0, col.1, col.2, 255]);
-    for py in y..(y + h).min(img.height()) {
-        for px in x..(x + w).min(img.width()) { img.put_pixel(px, py, rgba); }
-    }
+    for py in y..(y + h).min(img.height()) { for px in x..(x + w).min(img.width()) { img.put_pixel(px, py, rgba); } }
 }
 
 fn resolve_export_path(default_filename: &str, preset: Option<&str>) -> PathBuf {
-    let raw_input = if let Some(p) = preset {
-        p.trim().to_string()
-    } else {
+    let raw_input = if let Some(p) = preset { p.trim().to_string() } else {
         print!("  Save card to (folder or .png path, Enter for current dir): ");
         let _ = io::stdout().flush();
         let mut buf = String::new();
@@ -516,13 +533,9 @@ fn resolve_export_path(default_filename: &str, preset: Option<&str>) -> PathBuf 
         buf.trim().trim_matches('"').trim_matches('\'').to_string()
     };
     if raw_input.is_empty() { return env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(default_filename); }
-    let expanded = if raw_input == "~" {
-        dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-    } else if let Some(rest) = raw_input.strip_prefix("~/").or_else(|| raw_input.strip_prefix("~\\")) {
-        dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(rest)
-    } else {
-        PathBuf::from(&raw_input)
-    };
+    let expanded = if raw_input == "~" { dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")) }
+        else if let Some(rest) = raw_input.strip_prefix("~/").or_else(|| raw_input.strip_prefix("~\\")) { dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(rest) }
+        else { PathBuf::from(&raw_input) };
     let looks_png = expanded.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false);
     if expanded.is_dir() || raw_input.ends_with('/') || raw_input.ends_with('\\') || !looks_png {
         let _ = fs::create_dir_all(&expanded);
@@ -579,7 +592,7 @@ pub fn export_pokemon_card(data: &Value, preset_dest: Option<&str>) {
     }
     draw_text(&mut canvas, &format!("BASE STAT TOTAL: {}", bst), rx, sy + 14, 3, (255, 230, 110));
 
-    let out_path = resolve_export_path(&format!("pokefact_{}.png", name.to_lowercase()), preset_dest);
+    let out_path = resolve_export_path(&format!("pokefact_{}.png", name.to_lowercase().replace(' ', "_")), preset_dest);
     match canvas.save(&out_path) {
         Ok(_) => {
             let full = fs::canonicalize(&out_path).unwrap_or(out_path);
