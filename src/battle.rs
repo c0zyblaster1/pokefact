@@ -555,21 +555,22 @@ pub fn build_optimal_movepool(data: &Value, types: &[String], atk: i32, spa: i32
         for v in arr { if let Some(s) = v.as_str() { learnset.insert(s.to_string()); } }
     }
 
-    let mut seen = HashSet::new();
-    let mut candidates: Vec<(String, &'static str)> = Vec::new();
-    let mut push = |slug: &str, src: &'static str| {
+    fn push_cand(seen: &mut HashSet<String>, candidates: &mut Vec<(String, &'static str)>, slug: &str, src: &'static str) {
         let s = slug.trim().to_lowercase().replace(' ', "-").replace('\'', "");
         if !s.is_empty() && seen.insert(s.clone()) { candidates.push((s, src)); }
-    };
+    }
+
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<(String, &'static str)> = Vec::new();
 
     for &em in ELITE_MOVES {
-        if learnset.contains(em) { push(em, "META"); }
+        if learnset.contains(em) { push_cand(&mut seen, &mut candidates, em, "META"); }
         if candidates.len() >= 14 { break; }
     }
     if candidates.len() < 12 {
-        if let Some(arr) = data["level_moves"].as_array() { for m in arr.iter().rev().take(8) { if let Some(n) = m[1].as_str() { push(n, "GAME"); } } }
-        if let Some(arr) = data["tm_moves"].as_array() { for m in arr.iter().take(6) { if let Some(n) = m.as_str() { push(n, "TM"); } } }
-        if let Some(arr) = data["anime_moves"].as_array() { for m in arr.iter().take(4) { if let Some(n) = m.as_str() { push(n, "ANIME"); } } }
+        if let Some(arr) = data["level_moves"].as_array() { for m in arr.iter().rev().take(8) { if let Some(n) = m[1].as_str() { push_cand(&mut seen, &mut candidates, n, "GAME"); } } }
+        if let Some(arr) = data["tm_moves"].as_array() { for m in arr.iter().take(6) { if let Some(n) = m.as_str() { push_cand(&mut seen, &mut candidates, n, "TM"); } } }
+        if let Some(arr) = data["anime_moves"].as_array() { for m in arr.iter().take(4) { if let Some(n) = m.as_str() { push_cand(&mut seen, &mut candidates, n, "ANIME"); } } }
     }
 
     let fetched: Vec<BattleMove> = thread::scope(|s| {
