@@ -10,10 +10,10 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value;
 
 use crate::battle::{build_optimal_movepool, BattleMove};
-use crate::graphics::{fetch_animated_form_frames, print_vs_sprites, render_image_halfblock, resize_hq, vs_emblem};
+use crate::graphics::{fetch_animated_form_frames, render_image_halfblock, render_vs_hd_artwork, resize_hq, vs_emblem};
 use crate::{
     center_str, defensive_multipliers, detect_archetype, fetch_pokemon, get_stat, hp_bar, pad_left,
-    pad_right, rand_seed, spawn_play_cry, term_width, type_rgb, wrap_text, Rgb,
+    pad_right, rand_seed, run_top_pager, spawn_play_cry, term_dims, type_rgb, wrap_text, Rgb,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -35,8 +35,8 @@ impl Weather {
     fn tag(self) -> &'static str {
         match self {
             Weather::None => "CLEAR",
-            Weather::Sun(_) => "SUN (Fire+)",
-            Weather::Rain(_) => "RAIN (Water+)",
+            Weather::Sun(_) => "SUN (Fire 1.5x)",
+            Weather::Rain(_) => "RAIN (Water 1.5x)",
             Weather::Sand(_) => "SANDSTORM",
         }
     }
@@ -48,7 +48,7 @@ enum VsItem { None, Leftovers, SitrusBerry, LifeOrb, FocusSash }
 impl VsItem {
     fn tag(self) -> &'static str {
         match self {
-            VsItem::None => "",
+            VsItem::None => "None",
             VsItem::Leftovers => "Leftovers",
             VsItem::SitrusBerry => "Sitrus Berry",
             VsItem::LifeOrb => "Life Orb",
@@ -71,6 +71,11 @@ struct VsStep {
     dmg: i32, hp1_before: i32, hp2_before: i32, hp1_after: i32, hp2_after: i32,
     st1: VsStatus, st2: VsStatus, it1: VsItem, it2: VsItem,
     stg1: [i32; 5], stg2: [i32; 5], weather: Weather, log_text: String, col: Rgb,
+}
+
+enum PaneRow {
+    Sep,
+    Text(String),
 }
 
 struct VsScreenGuard { used_stty: bool }
@@ -574,6 +579,93 @@ fn bake_proportional_frames(
     (bake(raw1, mw1, mh1), bake(raw2, mw2, mh2))
 }
 
+fn build_telemetry_rows(
+    f1: &VsFighter, f2: &VsFighter,
+    hp1: i32, hp2: i32,
+    st1: VsStatus, st2: VsStatus,
+    it1: VsItem, it2: VsItem,
+    stg1: [i32; 5], stg2: [i32; 5],
+    wth: Weather,
+    active_step: Option<&VsStep>,
+    tel_cw: usize,
+) -> Vec<PaneRow> {
+    let mut s1 = f1.clone();
+    s1.hp = hp1; s1.status = st1; s1.item = it1; s1.stages = stg1;
+    let mut s2 = f2.clone();
+    s2.hp = hp2; s2.status = st2; s2.item = it2; s2.stages = stg2;
+
+    let (sp1, sp2) = (eff_speed(&s1), eff_speed(&s2));
+    let mut rows: Vec<PaneRow> = Vec::new();
+    rows.push(PaneRow::Text(center_str("LIVE BATTLE TELEMETRY", tel_cw).truecolor(80, 240, 255).bold().to_string()));
+    rows.push(PaneRow::Sep);
+
+    rows.push(PaneRow::Text(pad_right("SPEED TIER", tel_cw).truecolor(255, 215, 70).bold().to_string()));
+    let n1_short: String = f1.name.chars().take(12).collect();
+    let n2_short: String = f2.name.chars().take(12).collect();
+    rows.push(PaneRow::Text(pad_right(&format!("P1 {:<12} {:>3} SPE", n1_short, sp1), tel_cw).truecolor(f1.color.0, f1.color.1, f1.color.2).to_string()));
+    rows.push(PaneRow::Text(pad_right(&format!("P2 {:<12} {:>3} SPE", n2_short, sp2), tel_cw).truecolor(f2.color.0, f2.color.1, f2.color.2).to_string()));
+    let sp_lead = if sp1 > sp2 { format!("FASTER: {} (+{})", n1_short, sp1 - sp2) }
+        else if sp2 > sp1 { format!("FASTER: {} (+{})", n2_short, sp2 - sp1) }
+        else { "SPEED TIE (50/50)".into() };
+    rows.push(PaneRow::Text(pad_right(&sp_lead, tel_cw).truecolor(90, 235, 115).bold().to_string()));
+    rows.push(PaneRow::Sep);
+
+    rows.push(PaneRow::Text(pad_right("FIELD & MODIFIERS", tel_cw).truecolor(255, 215, 70).bold().to_string()));
+    rows.push(PaneRow::Text(pad_right(&format!("Weather: {}", wth.tag()), tel_cw).truecolor(130, 225, 255).to_string()));
+    rows.push(PaneRow::Text(pad_right(&format!("P1: {} | {}", f1.ability, it1.tag()), tel_cw).truecolor(205, 215, 230).to_string()));
+    rows.push(PaneRow::Text(pad_right(&format!("P2: {} | {}", f2.ability, it2.tag()), tel_cw).truecolor(205, 215, 230).to_string()));
+    let (st_s1, st_s2) = (format_stages(&stg1), format_stages(&stg2));
+    if !st_s1.is_empty() { rows.push(PaneRow::Text(pad_right(&format!("P1 Stg: {}", st_s1), tel_cw).yellow().to_string())); }
+    if !st_s2.is_empty() { rows.push(PaneRow::Text(pad_right(&format!("P2 Stg: {}", st_s2), tel_cw).yellow().to_string())); }
+    rows.push(PaneRow::Sep);
+
+    let mut push_calcs = |hdr: &str, atk: &VsFighter, def: &VsFighter, col: Rgb| {
+        rows.push(PaneRow::Text(pad_right(hdr, tel_cw).truecolor(col.0, col.1, col.2).bold().to_string()));
+        let mut scored: Vec<(i32, String, Rgb)> = Vec::new();
+        for mv in &atk.moves {
+            if mv.is_status { continue; }
+            let (dmin, eff, ab) = calc_dmg(mv, atk, def, wth, false, 0.85);
+            let (dmax, _, _) = calc_dmg(mv, atk, def, wth, false, 1.00);
+            let mc = type_rgb(&mv.mtype);
+            let mshort: String = mv.name.chars().take(13).collect();
+            let line = if let Some(abn) = ab {
+                format!("{:<13} BLOCK({})", mshort, abn.chars().take(6).collect::<String>())
+            } else if eff == 0.0 {
+                format!("{:<13} IMMUNE (0%)", mshort)
+            } else {
+                let p1 = (dmin as f32 / def.max_hp.max(1) as f32 * 100.0).round() as i32;
+                let p2 = (dmax as f32 / def.max_hp.max(1) as f32 * 100.0).round() as i32;
+                let e_t = if eff >= 3.9 { "4x" } else if eff >= 1.9 { "2x" } else if eff <= 0.51 { ".5" } else { "1x" };
+                format!("{:<13} {:>2}-{:>3}% [{}]", mshort, p1.min(999), p2.min(999), e_t)
+            };
+            scored.push((dmax, line, mc));
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, line, mc) in scored.into_iter().take(4) {
+            rows.push(PaneRow::Text(pad_right(&line, tel_cw).truecolor(mc.0, mc.1, mc.2).to_string()));
+        }
+    };
+
+    push_calcs(&format!("{} MOVE CALCS", n1_short), &s1, &s2, f1.color);
+    rows.push(PaneRow::Sep);
+    push_calcs(&format!("{} MOVE CALCS", n2_short), &s2, &s1, f2.color);
+
+    if let Some(st) = active_step {
+        rows.push(PaneRow::Sep);
+        rows.push(PaneRow::Text(pad_right("ACTIVE ACTION", tel_cw).truecolor(255, 215, 70).bold().to_string()));
+        let tgt_max = if st.p1_attacks { f2.max_hp } else { f1.max_hp };
+        let pct = (st.dmg as f32 / tgt_max.max(1) as f32 * 100.0).round() as i32;
+        let desc = if st.is_status {
+            format!("T{}: {} (Status)", st.turn, st.move_name)
+        } else {
+            format!("T{}: {} (-{} / {}%)", st.turn, st.move_name, st.dmg, pct)
+        };
+        rows.push(PaneRow::Text(pad_right(&desc, tel_cw).truecolor(st.col.0, st.col.1, st.col.2).bold().to_string()));
+    }
+
+    rows
+}
+
 fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, steps: &[VsStep], winner: &str, auto_loop: bool, shiny: bool) {
     let (raw1, raw2) = thread::scope(|s| {
         let h1 = s.spawn(|| fetch_animated_form_frames(d1, false, shiny, 20));
@@ -660,27 +752,32 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         if last_draw.elapsed() < Duration::from_millis(85) { continue; }
         last_draw = Instant::now();
 
-        let (tw, th) = crossterm::terminal::size().map(|(w, h)| (w as usize, h as usize)).unwrap_or((80, 28));
+        let (tw, th) = term_dims();
+        let show_tel = tw >= 120 && th >= 24;
         let is_micro = tw < 38 || th < 17;
-        let is_wide = tw >= 94;
-        let is_big = tw >= 132 && th >= 32;
+        let tel_cw: usize = if show_tel { if tw >= 165 { 36 } else { 32 } } else { 0 };
+        let tel_in: usize = if show_tel { tel_cw + 2 } else { 0 };
 
-        let box_w = if is_micro { tw.max(20) }
+        let total_w = if is_micro { tw.max(20) }
+            else if show_tel { tw.saturating_sub(4).clamp(116, 184) }
             else if tw <= 72 { tw.saturating_sub(2).max(34) }
-            else if tw <= 130 { tw.saturating_sub(4).clamp(68, 122) }
-            else { tw.saturating_sub(6).clamp(124, 156) };
-        let (inner, cw) = (box_w.saturating_sub(2), box_w.saturating_sub(4).max(16));
-        let margin = if is_micro { String::new() } else { " ".repeat(if tw > box_w + 2 { (tw - box_w) / 2 } else { 1 }) };
+            else { tw.saturating_sub(4).clamp(68, 118) };
+
+        let left_in = if show_tel { total_w.saturating_sub(tel_in + 3) } else { total_w.saturating_sub(2) };
+        let cw = left_in.saturating_sub(2).max(16);
+        let is_wide = cw >= 78;
+        let is_big = cw >= 108 && th >= 32;
+        let margin = if is_micro { String::new() } else { " ".repeat(if tw > total_w + 1 { (tw - total_w) / 2 } else { 0 }) };
 
         let log_view_rows = if is_micro { 2 } else if is_big { 9 } else if th >= 34 { 7 } else if th >= 26 { 5 } else { 3 };
-        let hud_overhead = if is_big { 14 } else if is_wide { 13 } else { 12 };
-        let max_sp_rows = if is_big { th.saturating_sub(hud_overhead + log_view_rows).clamp(8, 22) }
-            else if is_wide { th.saturating_sub(hud_overhead + log_view_rows).clamp(6, 16) }
+        let hud_overhead = if is_big { 13 } else if is_wide { 12 } else { 11 };
+        let max_sp_rows = if is_big { th.saturating_sub(hud_overhead + log_view_rows).clamp(8, 26) }
+            else if is_wide { th.saturating_sub(hud_overhead + log_view_rows).clamp(6, 19) }
             else if is_micro { th.saturating_sub(9 + log_view_rows).clamp(3, 6) }
-            else { th.saturating_sub(12 + log_view_rows).clamp(4, 12) };
+            else { th.saturating_sub(11 + log_view_rows).clamp(4, 13) };
 
         let vs_reserve = if is_big { 19 } else if is_wide { 15 } else if is_micro { 4 } else { 12 };
-        let max_upscale = if is_big { 2.25f32 } else if is_wide { 1.65 } else { 1.15 };
+        let max_upscale = if is_big { 2.5f32 } else if is_wide { 1.85 } else { 1.15 };
 
         if cache_dims != (tw, th) {
             cache_dims = (tw, th);
@@ -699,7 +796,6 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         };
 
         let tick = (start.elapsed().as_millis() / 165) as usize;
-        let bv = "│".truecolor(gold.0, gold.1, gold.2).to_string();
         let state_str = if finished { format!("WINNER: {}", winner) }
             else if paused { format!("PAUSED {}/{}", step_idx + 1, steps.len()) }
             else { format!("{:.1}x Move {}/{}", speeds[spd_i], step_idx + 1, steps.len()) };
@@ -707,42 +803,37 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
             else if is_wide { format!("POKEFACT VS ANALYZER  |  {}  |  WEATHER: {}  |  Q / Ctrl+C", state_str, wth.tag()) }
             else { format!("VS ANALYZER | {} | Q", state_str) };
 
-        let mut buf = String::with_capacity(18432);
-        buf.push_str("\x1b[?2026h\x1b[H");
-        buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("╭{}╮", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
-        buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, center_str(&top_title, cw).truecolor(gold.0, gold.1, gold.2).bold(), bv));
-        buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
+        let mut left_rows: Vec<PaneRow> = Vec::new();
+        left_rows.push(PaneRow::Text(center_str(&top_title, cw).truecolor(gold.0, gold.1, gold.2).bold().to_string()));
+        left_rows.push(PaneRow::Sep);
 
         if is_wide {
             let side_w = (cw.saturating_sub(4)) / 2;
             let mid_sp = cw.saturating_sub(side_w * 2);
             let n1 = fmt_hud_name(&f1.name, f1.height_m, st1, side_w);
             let n2 = fmt_hud_name(&f2.name, f2.height_m, st2, side_w);
-            buf.push_str(&format!("{}{} {}{}{} {}\x1b[K\r\n", margin, bv, n1.truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), " ".repeat(mid_sp), n2.truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), bv));
+            left_rows.push(PaneRow::Text(format!("{}{}{}", n1.truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), " ".repeat(mid_sp), n2.truecolor(f2.color.0, f2.color.1, f2.color.2).bold())));
 
-            let hp_w = if is_big { 22 } else { 15 };
-            let hp1_s = format!("{}/{}", hp1, f1.max_hp);
-            let hp2_s = format!("{}/{}", hp2, f2.max_hp);
+            let (hp1_s, hp2_s) = (format!("{}/{}", hp1, f1.max_hp), format!("{}/{}", hp2, f2.max_hp));
+            let hp_w = (if is_big { 22 } else { 15 }).min(side_w.saturating_sub(6 + hp1_s.len().max(hp2_s.len())).max(6));
             let h1_draw = format!("HP {} {}", hp_bar(hp1, f1.max_hp, hp_w), hp1_s);
             let h2_draw = format!("HP {} {}", hp_bar(hp2, f2.max_hp, hp_w), hp2_s);
-            let h1_vis = 3 + hp_w + 2 + 1 + hp1_s.len();
-            let h2_vis = 3 + hp_w + 2 + 1 + hp2_s.len();
-            buf.push_str(&format!("{}{} {}{}{}{}{} {}\x1b[K\r\n", margin, bv, h1_draw, " ".repeat(side_w.saturating_sub(h1_vis)), " ".repeat(mid_sp), h2_draw, " ".repeat(side_w.saturating_sub(h2_vis)), bv));
+            let (h1_vis, h2_vis) = (6 + hp_w + hp1_s.len(), 6 + hp_w + hp2_s.len());
+            left_rows.push(PaneRow::Text(format!("{}{}{}{}{}", h1_draw, " ".repeat(side_w.saturating_sub(h1_vis)), " ".repeat(mid_sp), h2_draw, " ".repeat(side_w.saturating_sub(h2_vis)))));
 
             let t1_info = format!("{} | {} | {} {}", f1.types.join("/"), f1.ability, it1.tag(), format_stages(&stg1));
             let t2_info = format!("{} | {} | {} {}", f2.types.join("/"), f2.ability, it2.tag(), format_stages(&stg2));
-            buf.push_str(&format!("{}{} {}{}{} {}\x1b[K\r\n", margin, bv, pad_right(&t1_info, side_w).dimmed(), " ".repeat(mid_sp), pad_right(&t2_info, side_w).dimmed(), bv));
+            left_rows.push(PaneRow::Text(format!("{}{}{}", pad_right(&t1_info, side_w).dimmed(), " ".repeat(mid_sp), pad_right(&t2_info, side_w).dimmed())));
         } else {
-            let hp_w = if is_micro { 5 } else if cw >= 48 { 12 } else { 8 };
-            let hp1_s = format!("{}/{}", hp1, f1.max_hp);
-            let hp2_s = format!("{}/{}", hp2, f2.max_hp);
-            let name_w = cw.saturating_sub(hp_w + 4 + hp1_s.len().max(hp2_s.len())).max(6);
+            let (hp1_s, hp2_s) = (format!("{}/{}", hp1, f1.max_hp), format!("{}/{}", hp2, f2.max_hp));
+            let max_hp_s = hp1_s.len().max(hp2_s.len());
+            let hp_w = (if is_micro { 4 } else if cw >= 48 { 12 } else { 7 }).min(cw.saturating_sub(max_hp_s + 10).max(3));
+            let name_w = cw.saturating_sub(hp_w + 4 + max_hp_s).max(6);
             let n1 = fmt_hud_name(&f1.name, f1.height_m, st1, name_w);
             let n2 = fmt_hud_name(&f2.name, f2.height_m, st2, name_w);
-            let p1_vis = name_w + 1 + hp_w + 2 + 1 + hp1_s.len();
-            let p2_vis = name_w + 1 + hp_w + 2 + 1 + hp2_s.len();
-            buf.push_str(&format!("{}{} {} {} {}{} {}\x1b[K\r\n", margin, bv, n1.truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), hp_bar(hp1, f1.max_hp, hp_w), hp1_s, " ".repeat(cw.saturating_sub(p1_vis)), bv));
-            buf.push_str(&format!("{}{} {} {} {}{} {}\x1b[K\r\n", margin, bv, n2.truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), hp_bar(hp2, f2.max_hp, hp_w), hp2_s, " ".repeat(cw.saturating_sub(p2_vis)), bv));
+            let (p1_vis, p2_vis) = (name_w + hp_w + 4 + hp1_s.len(), name_w + hp_w + 4 + hp2_s.len());
+            left_rows.push(PaneRow::Text(format!("{} {} {}{}", n1.truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), hp_bar(hp1, f1.max_hp, hp_w), hp1_s, " ".repeat(cw.saturating_sub(p1_vis)))));
+            left_rows.push(PaneRow::Text(format!("{} {} {}{}", n2.truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), hp_bar(hp2, f2.max_hp, hp_w), hp2_s, " ".repeat(cw.saturating_sub(p2_vis)))));
         }
 
         let ((w1, l1), (w2, l2)) = (&sp1_frames[tick % sp1_frames.len()], &sp2_frames[(tick + 1) % sp2_frames.len()]);
@@ -760,7 +851,9 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         };
 
         let avail_mid = cw.saturating_sub(*w1 + *w2 + 2);
-        let (vs_w, vs_rows) = if avail_mid < 6 { (2, vec!["VS"]) } else { vs_emblem(avail_mid, arena_h) };
+        let (vs_w, vs_rows) = if *w1 + *w2 + 2 > cw { (0, vec![]) }
+            else if avail_mid < 6 { (2, vec!["VS"]) }
+            else { vs_emblem(avail_mid, arena_h) };
         let avail = cw.saturating_sub(*w1 + *w2 + vs_w);
         let left_m = (avail / 4 + sh1).min(avail);
         let right_m = (avail / 4 + sh2).min(avail.saturating_sub(left_m));
@@ -771,10 +864,10 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
             let (t1, t2) = (arena_h.saturating_sub(l1.len()), arena_h.saturating_sub(l2.len()));
             let s1 = if hide1 || r < t1 { " ".repeat(*w1) } else { l1[r - t1].clone() };
             let s2 = if hide2 || r < t2 { " ".repeat(*w2) } else { l2[r - t2].clone() };
-            let mid = if r >= vs_top && r < vs_top + vs_rows.len() {
+            let mid = if vs_w > 0 && r >= vs_top && r < vs_top + vs_rows.len() {
                 vs_rows[r - vs_top].truecolor(gold.0, gold.1, gold.2).bold().to_string()
             } else { " ".repeat(vs_w) };
-            buf.push_str(&format!("{}{} {}{}{}{}{}{}{} {}\x1b[K\r\n", margin, bv, " ".repeat(left_m), s1, " ".repeat(m1), mid, " ".repeat(m2), s2, " ".repeat(right_m), bv));
+            left_rows.push(PaneRow::Text(format!("{}{}{}{}{}{}{}", " ".repeat(left_m), s1, " ".repeat(m1), mid, " ".repeat(m2), s2, " ".repeat(right_m))));
         }
 
         let (fx_txt, fx_col) = if finished {
@@ -787,9 +880,9 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
             let c = if phase >= 5 && cur.dmg > 0 { (255, 95, 95) } else { type_rgb(&cur.move_type) };
             (txt, c)
         } else { (String::new(), gold) };
-        buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, pad_right(&fx_txt, cw).truecolor(fx_col.0, fx_col.1, fx_col.2).bold(), bv));
+        left_rows.push(PaneRow::Text(pad_right(&fx_txt, cw).truecolor(fx_col.0, fx_col.1, fx_col.2).bold().to_string()));
 
-        buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
+        left_rows.push(PaneRow::Sep);
         let mut flat_log: Vec<(String, Rgb)> = Vec::new();
         for (i, st) in steps.iter().take(logged_count).enumerate() {
             let prefix = if !finished && i == step_idx { "▸ " } else { "  " };
@@ -803,13 +896,13 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         let start_line = end_line.saturating_sub(log_view_rows);
         for row_i in 0..log_view_rows {
             if let Some((txt, col)) = flat_log.get(start_line + row_i) {
-                buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, pad_right(txt, cw).truecolor(col.0, col.1, col.2), bv));
+                left_rows.push(PaneRow::Text(pad_right(txt, cw).truecolor(col.0, col.1, col.2).to_string()));
             } else {
-                buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, " ".repeat(cw), bv));
+                left_rows.push(PaneRow::Text(" ".repeat(cw)));
             }
         }
 
-        buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
+        left_rows.push(PaneRow::Sep);
         let ctrl_bar = if cw >= 74 {
             "[SPACE] Pause  [↑/↓] Scroll Log  [←/→] Step Move  [R] Replay  [+/-] Speed  [Q] Quit"
         } else if cw >= 46 {
@@ -817,8 +910,51 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         } else {
             "[SPC]P [W/S]Log [R]Rep [Q]Quit"
         };
-        buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, center_str(ctrl_bar, cw).truecolor(175, 200, 225), bv));
-        buf.push_str(&format!("{}{}\x1b[K\r\n\x1b[J\x1b[?2026l", margin, format!("╰{}╯", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
+        left_rows.push(PaneRow::Text(center_str(ctrl_bar, cw).truecolor(175, 200, 225).to_string()));
+
+        let bv = "│".truecolor(gold.0, gold.1, gold.2).to_string();
+        let mut buf = String::with_capacity(20480);
+        buf.push_str("\x1b[?2026h\x1b[H");
+
+        if show_tel {
+            let mut right_rows = build_telemetry_rows(f1, f2, hp1, hp2, st1, st2, it1, it2, stg1, stg2, wth, steps.get(step_idx), tel_cw);
+            let total_rows = left_rows.len().max(right_rows.len());
+            while left_rows.len() < total_rows { left_rows.insert(left_rows.len() - 2, PaneRow::Text(" ".repeat(cw))); }
+            while right_rows.len() < total_rows { right_rows.push(PaneRow::Text(" ".repeat(tel_cw))); }
+
+            let top = format!("╭{}┬{}╮", "─".repeat(left_in), "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
+            buf.push_str(&format!("{}{}\x1b[K\r\n", margin, top));
+            for i in 0..total_rows {
+                match (&left_rows[i], &right_rows[i]) {
+                    (PaneRow::Sep, PaneRow::Sep) => {
+                        let s = format!("├{}┼{}┤", "─".repeat(left_in), "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
+                        buf.push_str(&format!("{}{}\x1b[K\r\n", margin, s));
+                    }
+                    (PaneRow::Sep, PaneRow::Text(r)) => {
+                        let ls = format!("├{}┤", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2);
+                        buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, ls, r, bv));
+                    }
+                    (PaneRow::Text(l), PaneRow::Sep) => {
+                        let rs = format!("├{}┤", "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
+                        buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, l, rs));
+                    }
+                    (PaneRow::Text(l), PaneRow::Text(r)) => {
+                        buf.push_str(&format!("{}{} {} {} {} {}\x1b[K\r\n", margin, bv, l, bv, r, bv));
+                    }
+                }
+            }
+            let bot = format!("╰{}┴{}╯", "─".repeat(left_in), "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
+            buf.push_str(&format!("{}{}\x1b[K\r\n\x1b[J\x1b[?2026l", margin, bot));
+        } else {
+            buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("╭{}╮", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2)));
+            for row in &left_rows {
+                match row {
+                    PaneRow::Sep => buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2))),
+                    PaneRow::Text(l) => buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, l, bv)),
+                }
+            }
+            buf.push_str(&format!("{}{}\x1b[K\r\n\x1b[J\x1b[?2026l", margin, format!("╰{}╯", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2)));
+        }
 
         let _ = out.write_all(buf.as_bytes());
         let _ = out.flush();
@@ -832,16 +968,76 @@ fn short_stat(s: &str) -> &'static str {
     }
 }
 
-fn print_wrapped_row(margin: &str, text: &str, col: Rgb, is_bold: bool, cw: usize, gold: Rgb) {
+fn push_wrapped_row(out: &mut Vec<String>, margin: &str, text: &str, col: Rgb, is_bold: bool, cw: usize, gold: Rgb) {
     let bv = "│".truecolor(gold.0, gold.1, gold.2);
     for line in wrap_text(text, cw) {
         let p = pad_right(&line, cw);
         let s = if is_bold { p.truecolor(col.0, col.1, col.2).bold() } else { p.truecolor(col.0, col.1, col.2) };
-        println!("{}{} {} {}", margin, bv, s, bv);
+        out.push(format!("{}{} {} {}", margin, bv, s, bv));
     }
 }
 
-pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool, infinite: bool, shiny: bool) {
+fn build_vs_sprite_lines(
+    l1: &str, w1: usize, lines1: &[String], c1: Rgb,
+    l2: &str, w2: usize, lines2: &[String], c2: Rgb,
+    tw: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let gold = (255, 215, 70);
+    let cell1 = w1.max(l1.chars().count()).max(18);
+    let cell2 = w2.max(l2.chars().count()).max(18);
+    let max_sp_h = lines1.len().max(lines2.len());
+    let avail_mid = tw.saturating_sub(cell1 + cell2 + 6);
+    let (vs_w, vs_badge) = vs_emblem(avail_mid, max_sp_h);
+
+    if cell1 + cell2 + vs_w + 6 <= tw {
+        let total_w = cell1 + vs_w + cell2 + 4;
+        let margin = " ".repeat(tw.saturating_sub(total_w) / 2);
+        out.push(format!(
+            "{}{}  {}  {}",
+            margin,
+            center_str(l1, cell1).truecolor(c1.0, c1.1, c1.2).bold(),
+            " ".repeat(vs_w),
+            center_str(l2, cell2).truecolor(c2.0, c2.1, c2.2).bold()
+        ));
+        out.push(String::new());
+        let max_h = max_sp_h.max(vs_badge.len());
+        let vs_start = (max_h.saturating_sub(vs_badge.len())) / 2;
+        for r in 0..max_h {
+            let (p1_top, p2_top) = (max_h - lines1.len(), max_h - lines2.len());
+            let s1 = if r < p1_top { " ".repeat(cell1) } else {
+                let lp = (cell1.saturating_sub(w1)) / 2;
+                format!("{}{}{}", " ".repeat(lp), lines1[r - p1_top], " ".repeat(cell1.saturating_sub(w1 + lp)))
+            };
+            let s2 = if r < p2_top { " ".repeat(cell2) } else {
+                let lp = (cell2.saturating_sub(w2)) / 2;
+                format!("{}{}{}", " ".repeat(lp), lines2[r - p2_top], " ".repeat(cell2.saturating_sub(w2 + lp)))
+            };
+            let mid = if r >= vs_start && r < vs_start + vs_badge.len() {
+                vs_badge[r - vs_start].truecolor(gold.0, gold.1, gold.2).bold().to_string()
+            } else { " ".repeat(vs_w) };
+            out.push(format!("{}{}  {}  {}", margin, s1, mid, s2));
+        }
+        out.push(String::new());
+    } else {
+        let (_, stack_badge) = vs_emblem(tw.saturating_sub(4), 7);
+        out.push(center_str(l1, tw).truecolor(c1.0, c1.1, c1.2).bold().to_string());
+        out.push(String::new());
+        let lp1 = " ".repeat(tw.saturating_sub(w1) / 2);
+        for l in lines1 { out.push(format!("{}{}", lp1, l)); }
+        out.push(String::new());
+        for row in stack_badge { out.push(center_str(row, tw).truecolor(gold.0, gold.1, gold.2).bold().to_string()); }
+        out.push(String::new());
+        out.push(center_str(l2, tw).truecolor(c2.0, c2.1, c2.2).bold().to_string());
+        out.push(String::new());
+        let lp2 = " ".repeat(tw.saturating_sub(w2) / 2);
+        for l in lines2 { out.push(format!("{}{}", lp2, l)); }
+        out.push(String::new());
+    }
+    out
+}
+
+pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool, infinite: bool, shiny: bool, hd_mode: bool) {
     let pb = ProgressBar::new_spinner();
     pb.set_style(ProgressStyle::default_spinner().template("{spinner:.yellow} Loading forms, items & optimal movesets...").unwrap());
     pb.enable_steady_tick(Duration::from_millis(80));
@@ -876,38 +1072,28 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
         return;
     }
 
-    let tw = term_width();
-    let inner_w = if tw >= 120 { tw.saturating_sub(6).clamp(96, 138) } else { tw.saturating_sub(5).clamp(26, 96) };
+    let (tw, th) = term_dims();
+    let inner_w = if tw >= 120 { tw.saturating_sub(6).clamp(96, 180) } else { tw.saturating_sub(5).clamp(26, 96) };
     let (cw, gold) = (inner_w - 2, (255, 215, 70));
     let margin = " ".repeat(if tw > inner_w + 4 { (tw - (inner_w + 2)) / 2 } else { 1 });
     let bv = "│".truecolor(gold.0, gold.1, gold.2);
 
-    println!();
-    for line in wrap_text(&format!("FULL-POWER VS ARENA: {} ({}) VS {} ({})", f1.name, f1.types.join("/"), f2.name, f2.types.join("/")), inner_w + 2) {
-        println!("{}{}", margin, center_str(&line, inner_w + 2).truecolor(gold.0, gold.1, gold.2).bold());
-    }
-    println!();
-
-    let (raw1, raw2) = thread::scope(|s| {
-        let h1 = s.spawn(|| fetch_animated_form_frames(&d1, false, shiny, 1));
-        let h2 = s.spawn(|| fetch_animated_form_frames(&d2, false, shiny, 1));
-        (h1.join().unwrap_or_default(), h2.join().unwrap_or_default())
-    });
-    let usable_w = if tw >= 120 { tw.saturating_sub(28).min(130) } else if tw >= 76 { tw.saturating_sub(22) } else { tw.saturating_sub(6) };
-    let max_sp_h = if tw >= 120 { 22 } else { 16 };
-    let (b1, b2) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, usable_w, max_sp_h, if tw >= 120 { 2.0 } else { 1.4 });
-    let (sp1, sp2) = (&b1[0], &b2[0]);
-    print_vs_sprites(&format!("[P1] {} ({:.1}m)", f1.name, f1.height_m), sp1.0, &sp1.1, f1.color, &format!("[P2] {} ({:.1}m)", f2.name, f2.height_m), sp2.0, &sp2.1, f2.color);
+    let title_text = format!("FULL-POWER VS ARENA: {} ({}) VS {} ({})", f1.name, f1.types.join("/"), f2.name, f2.types.join("/"));
+    let title_lines: Vec<String> = wrap_text(&title_text, inner_w + 2)
+        .into_iter()
+        .map(|l| format!("{}{}", margin, center_str(&l, inner_w + 2).truecolor(gold.0, gold.1, gold.2).bold()))
+        .collect();
 
     let s1: Vec<(String, i32)> = d1["stats"].as_array().unwrap().iter().map(|s| (s[0].as_str().unwrap().into(), s[1].as_i64().unwrap() as i32)).collect();
     let s2: Vec<(String, i32)> = d2["stats"].as_array().unwrap().iter().map(|s| (s[0].as_str().unwrap().into(), s[1].as_i64().unwrap() as i32)).collect();
 
-    println!("{}{}", margin, format!("╭{}╮", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
+    let mut box_lines: Vec<String> = Vec::new();
+    box_lines.push(format!("{}{}", margin, format!("╭{}╮", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2)));
     let sw = if cw >= 66 { (cw - 6) / 2 } else { (cw - 4) / 2 };
     let n1_lbl = if cw >= 66 { format!("{} ({})", f1.name, detect_archetype(&s1)) } else { f1.name.clone() };
     let n2_lbl = if cw >= 66 { format!("{} ({})", f2.name, detect_archetype(&s2)) } else { f2.name.clone() };
-    println!("{}{} {}{}{} {}", margin, bv, pad_right(&n1_lbl, sw).truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), center_str("VS", cw - sw * 2).truecolor(gold.0, gold.1, gold.2).bold(), pad_left(&n2_lbl, sw).truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), bv);
-    println!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
+    box_lines.push(format!("{}{} {}{}{} {}", margin, bv, pad_right(&n1_lbl, sw).truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), center_str("VS", cw - sw * 2).truecolor(gold.0, gold.1, gold.2).bold(), pad_left(&n2_lbl, sw).truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), bv));
+    box_lines.push(format!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2)));
 
     let (mut bst1, mut bst2, mut w1, mut w2) = (0, 0, 0, 0);
     for i in 0..s1.len().min(s2.len()) {
@@ -916,31 +1102,68 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
         if v1 > v2 { w1 += 1; } else if v2 > v1 { w2 += 1; }
         let lbl = short_stat(&s1[i].0);
         if cw >= 44 {
-            let bw = ((cw - 20) / 2).clamp(4, 24);
+            let bw = ((cw - 20) / 2).clamp(4, 34);
             let ex = cw.saturating_sub(20 + bw * 2);
             let (c1f, c2f) = (((v1 as f32 / 255.0) * bw as f32).round().min(bw as f32) as usize, ((v2 as f32 / 255.0) * bw as f32).round().min(bw as f32) as usize);
             let b1 = format!("{}{}", "█".repeat(c1f).truecolor(f1.color.0, f1.color.1, f1.color.2), "░".repeat(bw - c1f).truecolor(55, 55, 65));
             let b2 = format!("{}{}", "█".repeat(c2f).truecolor(f2.color.0, f2.color.1, f2.color.2), "░".repeat(bw - c2f).truecolor(55, 55, 65));
-            println!("{}{} {} {:>3} {} vs {} {:<3}{} {}", margin, bv, pad_right(lbl, 7).bold(), v1, b1, b2, v2, " ".repeat(ex), bv);
+            box_lines.push(format!("{}{} {} {:>3} {} vs {} {:<3}{} {}", margin, bv, pad_right(lbl, 7).bold(), v1, b1, b2, v2, " ".repeat(ex), bv));
         } else {
             let d = if v1 > v2 { format!("P1 +{}", v1 - v2) } else if v2 > v1 { format!("P2 +{}", v2 - v1) } else { "TIE".into() };
-            println!("{}{} {} {:>3} vs {:<3} {} {}", margin, bv, pad_right(lbl, 7).bold(), v1, v2, pad_right(&d, cw.saturating_sub(19)), bv);
+            box_lines.push(format!("{}{} {} {:>3} vs {:<3} {} {}", margin, bv, pad_right(lbl, 7).bold(), v1, v2, pad_right(&d, cw.saturating_sub(19)), bv));
         }
     }
 
-    println!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
-    print_wrapped_row(&margin, &format!("BST: {} ({}) vs {} ({}) | Stats: {}-{} | Items: {} vs {}", f1.name, bst1, f2.name, bst2, w1, w2, f1.item.tag(), f2.item.tag()), (255, 235, 140), true, cw, gold);
-    println!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
-    for st in &steps { print_wrapped_row(&margin, &st.log_text, st.col, false, cw, gold); }
+    box_lines.push(format!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2)));
+    push_wrapped_row(&mut box_lines, &margin, &format!("BST: {} ({}) vs {} ({}) | Stats: {}-{} | Items: {} vs {}", f1.name, bst1, f2.name, bst2, w1, w2, f1.item.tag(), f2.item.tag()), (255, 235, 140), true, cw, gold);
+    box_lines.push(format!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2)));
+    for st in &steps { push_wrapped_row(&mut box_lines, &margin, &st.log_text, st.col, false, cw, gold); }
 
     let (pct1, pct2) = (((end_hp1 as f32 / f1.max_hp as f32) * 100.0).round() as i32, ((end_hp2 as f32 / f2.max_hp as f32) * 100.0).round() as i32);
-    println!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
-    let hp_w = cw.saturating_sub(24).clamp(6, 36);
+    box_lines.push(format!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2)));
+    let hp_w = cw.saturating_sub(24).clamp(6, 42);
     let pad_e = cw.saturating_sub(24 + hp_w);
-    println!("{}{} {} {} {:>3}%{} {}", margin, bv, pad_right(&f1.name, 16).truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), hp_bar(end_hp1, f1.max_hp, hp_w), pct1, " ".repeat(pad_e), bv);
-    println!("{}{} {} {} {:>3}%{} {}", margin, bv, pad_right(&f2.name, 16).truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), hp_bar(end_hp2, f2.max_hp, hp_w), pct2, " ".repeat(pad_e), bv);
-    print_wrapped_row(&margin, &format!("WINNER: {} (KO in {} turns | Tip: add --animate to analyze live!)", winner, steps.last().map(|s| s.turn).unwrap_or(1)), gold, true, cw, gold);
-    println!("{}{}\n", margin, format!("╰{}╯", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2));
+    box_lines.push(format!("{}{} {} {} {:>3}%{} {}", margin, bv, pad_right(&f1.name, 16).truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), hp_bar(end_hp1, f1.max_hp, hp_w), pct1, " ".repeat(pad_e), bv));
+    box_lines.push(format!("{}{} {} {} {:>3}%{} {}", margin, bv, pad_right(&f2.name, 16).truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), hp_bar(end_hp2, f2.max_hp, hp_w), pct2, " ".repeat(pad_e), bv));
+    push_wrapped_row(&mut box_lines, &margin, &format!("WINNER: {} (KO in {} turns | Tip: add --animate or -hd!)", winner, steps.last().map(|s| s.turn).unwrap_or(1)), gold, true, cw, gold);
+    box_lines.push(format!("{}{}", margin, format!("╰{}╯", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2)));
+    box_lines.push(String::new());
 
+    let l1 = format!("[P1] {} ({:.1}m)", f1.name, f1.height_m);
+    let l2 = format!("[P2] {} ({:.1}m)", f2.name, f2.height_m);
+
+    if hd_mode {
+        let mut out = io::stdout();
+        let _ = write!(out, "\x1b[2J\x1b[H");
+        let _ = out.flush();
+        println!();
+        for l in &title_lines { println!("{}", l); }
+        println!();
+        if render_vs_hd_artwork(&d1, &l1, f1.color, f1.height_m, &d2, &l2, f2.color, f2.height_m, shiny, inner_w + 2) {
+            for l in &box_lines { println!("{}", l); }
+            if let Some(h) = audio_h { let _ = h.join(); }
+            return;
+        }
+    }
+
+    let (raw1, raw2) = thread::scope(|s| {
+        let h1 = s.spawn(|| fetch_animated_form_frames(&d1, false, shiny, 1));
+        let h2 = s.spawn(|| fetch_animated_form_frames(&d2, false, shiny, 1));
+        (h1.join().unwrap_or_default(), h2.join().unwrap_or_default())
+    });
+    let usable_w = if tw >= 120 { (inner_w + 2).saturating_sub(24) } else if tw >= 76 { tw.saturating_sub(22) } else { tw.saturating_sub(6) };
+    let max_sp_h = if th >= 42 { 26 } else if th >= 32 { 21 } else { 15 };
+    let max_up = if tw >= 140 && th >= 34 { 2.4f32 } else if tw >= 100 { 1.8 } else { 1.25 };
+    let (b1, b2) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, usable_w, max_sp_h, max_up);
+    let (sp1, sp2) = (&b1[0], &b2[0]);
+
+    let mut page: Vec<String> = Vec::new();
+    page.push(String::new());
+    page.extend(title_lines);
+    page.push(String::new());
+    page.extend(build_vs_sprite_lines(&l1, sp1.0, &sp1.1, f1.color, &l2, sp2.0, &sp2.1, f2.color, tw));
+    page.extend(box_lines);
+
+    run_top_pager(&page, &format!("{} VS {}", f1.name, f2.name), gold);
     if let Some(h) = audio_h { let _ = h.join(); }
 }
