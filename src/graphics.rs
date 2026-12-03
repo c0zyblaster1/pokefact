@@ -54,15 +54,63 @@ fn crop_transparent(img: &DynamicImage) -> DynamicImage {
     }
 }
 
-pub fn resize_hq(img: &DynamicImage, target_w: u32, target_h: u32) -> DynamicImage {
-    let (cw, ch) = img.dimensions();
-    let (tw, th) = (target_w.max(2), target_h.max(2));
-    if tw == cw && th == ch { return img.clone(); }
-    if cw <= 128 && ch <= 128 { return img.resize_exact(tw, th, FilterType::Nearest); }
+fn pix_similar(a: Rgba<u8>, b: Rgba<u8>) -> bool {
+    if a[3] < 40 && b[3] < 40 { return true; }
+    if a[3] < 40 || b[3] < 40 { return false; }
+    (a[0] as i32 - b[0] as i32).abs()
+        + (a[1] as i32 - b[1] as i32).abs()
+        + (a[2] as i32 - b[2] as i32).abs() <= 18
+}
 
-    let rgba = img.to_rgba8();
+fn scale2x_epx(src: &RgbaImage) -> RgbaImage {
+    let (w, h) = src.dimensions();
+    if w == 0 || h == 0 { return src.clone(); }
+    let mut dst = RgbaImage::new(w * 2, h * 2);
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let p = *src.get_pixel(x, y);
+            let a = *src.get_pixel(x, ym);
+            let b = *src.get_pixel(xp, y);
+            let c = *src.get_pixel(xm, y);
+            let d = *src.get_pixel(x, yp);
+            let (e0, e1, e2, e3) = if !pix_similar(c, b) && !pix_similar(a, d) {
+                (
+                    if pix_similar(c, a) { a } else { p },
+                    if pix_similar(a, b) { b } else { p },
+                    if pix_similar(d, c) { c } else { p },
+                    if pix_similar(b, d) { d } else { p },
+                )
+            } else {
+                (p, p, p, p)
+            };
+            dst.put_pixel(x * 2, y * 2, e0);
+            dst.put_pixel(x * 2 + 1, y * 2, e1);
+            dst.put_pixel(x * 2, y * 2 + 1, e2);
+            dst.put_pixel(x * 2 + 1, y * 2 + 1, e3);
+        }
+    }
+    dst
+}
+
+fn enhance_rgb(r: f32, g: f32, b: f32, contrast: f32, sat: f32) -> (u8, u8, u8) {
+    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    let sr = lum + (r - lum) * sat;
+    let sg = lum + (g - lum) * sat;
+    let sb = lum + (b - lum) * sat;
+    let cr = ((sr - 128.0) * contrast + 128.0).clamp(0.0, 255.0).round() as u8;
+    let cg = ((sg - 128.0) * contrast + 128.0).clamp(0.0, 255.0).round() as u8;
+    let cb = ((sb - 128.0) * contrast + 128.0).clamp(0.0, 255.0).round() as u8;
+    (cr, cg, cb)
+}
+
+fn premul_lanczos(src: &RgbaImage, tw: u32, th: u32, alpha_cut: u8) -> RgbaImage {
+    let (cw, ch) = src.dimensions();
     let mut pm = RgbaImage::new(cw, ch);
-    for (x, y, p) in rgba.enumerate_pixels() {
+    for (x, y, p) in src.enumerate_pixels() {
         let a = p[3] as u32;
         pm.put_pixel(x, y, Rgba([
             ((p[0] as u32 * a + 127) / 255) as u8,
@@ -71,23 +119,91 @@ pub fn resize_hq(img: &DynamicImage, target_w: u32, target_h: u32) -> DynamicIma
             p[3],
         ]));
     }
-    let filter = if tw >= 54 { FilterType::CatmullRom } else { FilterType::Triangle };
-    let resized = DynamicImage::ImageRgba8(pm).resize_exact(tw, th, filter).to_rgba8();
-    let boost = |v: u32| -> u8 { ((v as f32 - 128.0) * 1.10 + 128.0).clamp(0.0, 255.0).round() as u8 };
-
+    let resized = DynamicImage::ImageRgba8(pm)
+        .resize_exact(tw, th, FilterType::Lanczos3)
+        .to_rgba8();
     let mut out = RgbaImage::new(tw, th);
     for (x, y, p) in resized.enumerate_pixels() {
         let a = p[3] as u32;
-        if a >= 45 {
-            let r = ((p[0] as u32 * 255 + a / 2) / a).min(255);
-            let g = ((p[1] as u32 * 255 + a / 2) / a).min(255);
-            let b = ((p[2] as u32 * 255 + a / 2) / a).min(255);
-            out.put_pixel(x, y, Rgba([boost(r), boost(g), boost(b), 255]));
+        if p[3] >= alpha_cut && a > 0 {
+            let r = ((p[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            let g = ((p[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            let b = ((p[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+            out.put_pixel(x, y, Rgba([r, g, b, 255]));
         } else {
             out.put_pixel(x, y, Rgba([0, 0, 0, 0]));
         }
     }
-    DynamicImage::ImageRgba8(out)
+    out
+}
+
+fn sharpen_opaque(img: &RgbaImage, amount: f32, contrast: f32, sat: f32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let mut out = RgbaImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let p = *img.get_pixel(x, y);
+            if p[3] < 45 {
+                out.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+                continue;
+            }
+            let (mut sr, mut sg, mut sb, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            if x > 0 {
+                let n = *img.get_pixel(x - 1, y);
+                if n[3] >= 45 { sr += n[0] as f32; sg += n[1] as f32; sb += n[2] as f32; cnt += 1.0; }
+            }
+            if x + 1 < w {
+                let n = *img.get_pixel(x + 1, y);
+                if n[3] >= 45 { sr += n[0] as f32; sg += n[1] as f32; sb += n[2] as f32; cnt += 1.0; }
+            }
+            if y > 0 {
+                let n = *img.get_pixel(x, y - 1);
+                if n[3] >= 45 { sr += n[0] as f32; sg += n[1] as f32; sb += n[2] as f32; cnt += 1.0; }
+            }
+            if y + 1 < h {
+                let n = *img.get_pixel(x, y + 1);
+                if n[3] >= 45 { sr += n[0] as f32; sg += n[1] as f32; sb += n[2] as f32; cnt += 1.0; }
+            }
+            let (r, g, b) = if cnt > 0.0 && amount > 0.0 {
+                (
+                    p[0] as f32 + (p[0] as f32 - sr / cnt) * amount,
+                    p[1] as f32 + (p[1] as f32 - sg / cnt) * amount,
+                    p[2] as f32 + (p[2] as f32 - sb / cnt) * amount,
+                )
+            } else {
+                (p[0] as f32, p[1] as f32, p[2] as f32)
+            };
+            let (er, eg, eb) = enhance_rgb(r, g, b, contrast, sat);
+            out.put_pixel(x, y, Rgba([er, eg, eb, 255]));
+        }
+    }
+    out
+}
+
+pub fn resize_hq(img: &DynamicImage, target_w: u32, target_h: u32) -> DynamicImage {
+    let (cw, ch) = img.dimensions();
+    let (tw, th) = (target_w.max(2), target_h.max(2));
+    let rgba = img.to_rgba8();
+
+    if cw <= 128 && ch <= 128 {
+        if tw == cw && th == ch {
+            return DynamicImage::ImageRgba8(sharpen_opaque(&rgba, 0.10, 1.05, 1.10));
+        }
+        if tw > cw || th > ch {
+            let mut up = scale2x_epx(&rgba);
+            if tw > cw * 2 || th > ch * 2 { up = scale2x_epx(&up); }
+            if up.width() == tw && up.height() == th {
+                return DynamicImage::ImageRgba8(sharpen_opaque(&up, 0.14, 1.05, 1.10));
+            }
+            let fit = premul_lanczos(&up, tw, th, 85);
+            return DynamicImage::ImageRgba8(sharpen_opaque(&fit, 0.34, 1.06, 1.11));
+        }
+        let fit = premul_lanczos(&rgba, tw, th, 80);
+        return DynamicImage::ImageRgba8(sharpen_opaque(&fit, 0.38, 1.06, 1.11));
+    }
+
+    let fit = premul_lanczos(&rgba, tw, th, 96);
+    DynamicImage::ImageRgba8(sharpen_opaque(&fit, 0.46, 1.07, 1.12))
 }
 
 pub fn render_image_halfblock(img: &DynamicImage, silhouette: bool) -> (usize, Vec<String>) {
@@ -117,7 +233,7 @@ fn render_rgba_lines(img: &DynamicImage, max_width: u32, silhouette: bool) -> (u
     let (cw, ch) = cropped.dimensions();
     let final_img = if cw > max_width {
         let raw_h = ((ch as f32 / cw.max(1) as f32) * max_width as f32).round().max(2.0) as u32;
-        let new_h = if cw > 128 { ((raw_h + 1) / 2) * 2 } else { raw_h };
+        let new_h = ((raw_h + 1) / 2) * 2;
         resize_hq(&cropped, max_width, new_h)
     } else {
         cropped
