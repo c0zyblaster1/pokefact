@@ -338,6 +338,7 @@ struct AnimGuard { used_stty: bool }
 
 impl AnimGuard {
     fn enter() -> Self {
+        #[allow(unused_mut)]
         let mut used_stty = false;
         if enable_raw_mode().is_err() {
             #[cfg(unix)]
@@ -446,7 +447,148 @@ pub fn play_animated_sprite(data: &Value, infinite: bool, shiny: bool) {
     }
 }
 
-pub fn render_hd_artwork(data: &Value) -> bool {
+fn encode_sixel_adaptive(img: &RgbaImage) -> String {
+    let (w, h) = img.dimensions();
+    let mut sums = vec![(0u64, 0u64, 0u64, 0u32); 32768];
+    for p in img.pixels() {
+        if p[3] < 40 { continue; }
+        let idx = (((p[0] as usize) >> 3) << 10) | (((p[1] as usize) >> 3) << 5) | ((p[2] as usize) >> 3);
+        let e = &mut sums[idx];
+        e.0 += p[0] as u64;
+        e.1 += p[1] as u64;
+        e.2 += p[2] as u64;
+        e.3 += 1;
+    }
+
+    let mut initial: Vec<(u8, u8, u8, u32)> = Vec::new();
+    for &(rs, gs, bs, c) in &sums {
+        if c > 0 {
+            initial.push(((rs / c as u64) as u8, (gs / c as u64) as u8, (bs / c as u64) as u8, c));
+        }
+    }
+    if initial.is_empty() { return String::new(); }
+
+    let mut boxes: Vec<Vec<(u8, u8, u8, u32)>> = vec![initial];
+    while boxes.len() < 255 {
+        let (mut best_bi, mut best_score, mut best_ch) = (None, 0u64, 0u8);
+        for (bi, b) in boxes.iter().enumerate() {
+            if b.len() <= 1 { continue; }
+            let (mut r0, mut r1, mut g0, mut g1, mut b0, mut b1) = (255u8, 0u8, 255u8, 0u8, 255u8, 0u8);
+            let mut tot = 0u64;
+            for &(r, g, bl, c) in b {
+                r0 = r0.min(r); r1 = r1.max(r);
+                g0 = g0.min(g); g1 = g1.max(g);
+                b0 = b0.min(bl); b1 = b1.max(bl);
+                tot += c as u64;
+            }
+            let (dr, dg, db) = ((r1 - r0) as u64, (g1 - g0) as u64, (b1 - b0) as u64);
+            let (max_d, ch) = if dr >= dg && dr >= db { (dr, 0) } else if dg >= db { (dg, 1) } else { (db, 2) };
+            if max_d == 0 { continue; }
+            let score = max_d * (tot + 32);
+            if score > best_score { best_score = score; best_bi = Some(bi); best_ch = ch; }
+        }
+        let Some(bi) = best_bi else { break; };
+        let b = &mut boxes[bi];
+        match best_ch {
+            0 => b.sort_unstable_by_key(|x| x.0),
+            1 => b.sort_unstable_by_key(|x| x.1),
+            _ => b.sort_unstable_by_key(|x| x.2),
+        }
+        let half: u64 = b.iter().map(|x| x.3 as u64).sum::<u64>() / 2;
+        let (mut acc, mut mid) = (0u64, 1usize);
+        for (i, x) in b.iter().enumerate() {
+            acc += x.3 as u64;
+            if acc >= half { mid = (i + 1).clamp(1, b.len() - 1); break; }
+        }
+        let right = b.split_off(mid);
+        boxes.push(right);
+    }
+
+    let mut palette: Vec<(u8, u8, u8)> = Vec::with_capacity(boxes.len());
+    for b in &boxes {
+        let (mut rs, mut gs, mut bs, mut tot) = (0u64, 0u64, 0u64, 0u64);
+        for &(r, g, bl, c) in b {
+            let cw = c as u64;
+            rs += r as u64 * cw; gs += g as u64 * cw; bs += bl as u64 * cw; tot += cw;
+        }
+        if tot > 0 { palette.push(((rs / tot) as u8, (gs / tot) as u8, (bs / tot) as u8)); }
+    }
+    if palette.is_empty() { return String::new(); }
+
+    let mut lut = vec![0u8; 32768];
+    for (idx, &(rs, gs, bs, c)) in sums.iter().enumerate() {
+        if c == 0 { continue; }
+        let (r, g, b) = ((rs / c as u64) as i32, (gs / c as u64) as i32, (bs / c as u64) as i32);
+        let (mut best_i, mut best_d) = (0u8, i32::MAX);
+        for (pi, &(pr, pg, pb)) in palette.iter().enumerate() {
+            let (dr, dg, db) = (r - pr as i32, g - pg as i32, b - pb as i32);
+            let d = dr * dr + dg * dg + db * db;
+            if d < best_d { best_d = d; best_i = pi as u8; }
+        }
+        lut[idx] = best_i;
+    }
+
+    let n_col = palette.len();
+    let mut out = String::with_capacity((w * h / 2) as usize);
+    out.push_str(&format!("\x1bP0;1q\"1;1;{};{}", w, h));
+    for (i, &(r, g, b)) in palette.iter().enumerate() {
+        out.push_str(&format!("#{};2;{};{};{}", i, (r as u32 * 100 + 127) / 255, (g as u32 * 100 + 127) / 255, (b as u32 * 100 + 127) / 255));
+    }
+
+    for band_y in (0..h).step_by(6) {
+        let mut used = vec![false; n_col];
+        let mut rows: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n_col];
+        for x in 0..w {
+            let mut col_entries = [(0usize, 0u8); 6];
+            let mut col_len = 0usize;
+            for bit in 0..6u32 {
+                let y = band_y + bit;
+                if y >= h { break; }
+                let p = img.get_pixel(x, y);
+                if p[3] < 40 { continue; }
+                let cell = (((p[0] as usize) >> 3) << 10) | (((p[1] as usize) >> 3) << 5) | ((p[2] as usize) >> 3);
+                let ci = lut[cell] as usize;
+                let mask = 1u8 << bit;
+                let mut found = false;
+                for e in col_entries[..col_len].iter_mut() {
+                    if e.0 == ci { e.1 |= mask; found = true; break; }
+                }
+                if !found { col_entries[col_len] = (ci, mask); col_len += 1; }
+            }
+            for &(ci, mask) in &col_entries[..col_len] { used[ci] = true; rows[ci].push((x, mask)); }
+        }
+        let mut first = true;
+        for c in 0..n_col {
+            if !used[c] { continue; }
+            if !first { out.push('$'); }
+            first = false;
+            out.push_str(&format!("#{}", c));
+            let rlist = &rows[c];
+            let (mut cx, mut idx_r) = (0u32, 0usize);
+            while idx_r < rlist.len() {
+                let (x, mask) = rlist[idx_r];
+                if x > cx {
+                    let gap = x - cx;
+                    if gap > 3 { out.push_str(&format!("!{}?", gap)); } else { for _ in 0..gap { out.push('?'); } }
+                }
+                let mut run = 1u32;
+                while idx_r + (run as usize) < rlist.len()
+                    && rlist[idx_r + (run as usize)].0 == x + run
+                    && rlist[idx_r + (run as usize)].1 == mask
+                { run += 1; }
+                let ch = (63 + mask) as char;
+                if run > 3 { out.push_str(&format!("!{}{}", run, ch)); } else { for _ in 0..run { out.push(ch); } }
+                cx = x + run;
+                idx_r += run as usize;
+            }
+        }
+        out.push('-');
+    }
+    out.push_str("\x1b\\");
+    out
+}
+
+pub fn render_hd_artwork(data: &Value, shiny_only: bool) -> bool {
     let term = env::var("TERM").unwrap_or_default().to_lowercase();
     let term_prog = env::var("TERM_PROGRAM").unwrap_or_default().to_lowercase();
     let is_kitty = env::var("KITTY_WINDOW_ID").is_ok() || env::var("WEZTERM_EXECUTABLE").is_ok()
@@ -455,100 +597,115 @@ pub fn render_hd_artwork(data: &Value) -> bool {
         || term_prog.contains("iterm") || term_prog.contains("mintty");
     if !is_kitty && !is_sixel { return false; }
 
-    let (tw, th) = current_term_dims();
-    let u_norm = data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("").to_string();
-    let u_shiny = if tw >= 100 {
-        data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| data["shiny_sprite"].as_str()).unwrap_or("").to_string()
-    } else { String::new() };
+    let types: Vec<String> = data["types"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    let theme = if shiny_only { Theme { primary: (255, 215, 70), secondary: (255, 120, 220) } } else { theme_for_types(&types) };
 
-    let (b1, b2) = thread::scope(|s| {
-        let h1 = s.spawn(|| fetch_bytes(&u_norm));
-        let h2 = s.spawn(|| if u_shiny.is_empty() || u_shiny == u_norm { None } else { fetch_bytes(&u_shiny) });
-        (h1.join().ok().flatten(), h2.join().ok().flatten())
-    });
+    let mut jobs: Vec<(String, String)> = Vec::new();
+    let u_norm = data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("");
+    let u_shiny = data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| data["shiny_sprite"].as_str()).unwrap_or("");
 
-    let Some(bytes1) = b1 else { return false; };
-    let Ok(img1) = image::load_from_memory(&bytes1) else { return false; };
-    let img2_opt = b2.and_then(|b| image::load_from_memory(&b).ok());
-
-    let unit_px = if is_kitty { ((th as u32) * 12).clamp(320, 440) } else { ((th as u32) * 10).clamp(260, 360) };
-    let final_rgba: RgbaImage = if let Some(img2) = img2_opt {
-        let r1 = img1.resize(unit_px, unit_px, FilterType::Lanczos3).to_rgba8();
-        let r2 = img2.resize(unit_px, unit_px, FilterType::Lanczos3).to_rgba8();
-        let gap = 40u32;
-        let ch = r1.height().max(r2.height());
-        let cw = r1.width() + gap + r2.width();
-        let mut comp = RgbaImage::from_pixel(cw, ch, Rgba([0, 0, 0, 0]));
-        let (y1, y2) = ((ch - r1.height()) / 2, (ch - r2.height()) / 2);
-        for (x, y, p) in r1.enumerate_pixels() { if p[3] > 20 { comp.put_pixel(x, y1 + y, *p); } }
-        let ox2 = r1.width() + gap;
-        for (x, y, p) in r2.enumerate_pixels() { if p[3] > 20 { comp.put_pixel(ox2 + x, y2 + y, *p); } }
-        comp
+    if shiny_only {
+        let u = if !u_shiny.is_empty() { u_shiny } else { u_norm };
+        if !u.is_empty() { jobs.push(("SHINY".into(), u.into())); }
     } else {
-        img1.resize(unit_px, unit_px, FilterType::Lanczos3).to_rgba8()
-    };
-
-    if is_kitty {
-        let mut png_buf = Vec::new();
-        if DynamicImage::ImageRgba8(final_rgba.clone()).write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png).is_ok() {
-            let b64 = STANDARD.encode(&png_buf);
-            let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
-            for (i, chunk) in chunks.iter().enumerate() {
-                let more = if i + 1 < chunks.len() { 1 } else { 0 };
-                let s = std::str::from_utf8(chunk).unwrap_or("");
-                if i == 0 { print!("  \x1b_Ga=T,f=100,m={};{}\x1b\\", more, s); }
-                else { print!("\x1b_Gm={};{}\x1b\\", more, s); }
-            }
-            println!("\n");
-            return true;
-        }
+        if !u_norm.is_empty() { jobs.push(("NORMAL".into(), u_norm.into())); }
+        if !u_shiny.is_empty() && u_shiny != u_norm { jobs.push(("SHINY".into(), u_shiny.into())); }
     }
 
-    if is_sixel {
-        let (w, h) = final_rgba.dimensions();
-        let mut out = String::with_capacity((w * h) as usize);
-        out.push_str("\x1bPq");
-        for r in 0..6u32 { for g in 0..6u32 { for b in 0..6u32 { out.push_str(&format!("#{};2;{};{};{}", r * 36 + g * 6 + b, r * 20, g * 20, b * 20)); } } }
-        for band_y in (0..h).step_by(6) {
-            let mut used = [false; 216];
-            let mut rows: Vec<Vec<(u32, u8)>> = vec![Vec::new(); 216];
-            for x in 0..w {
-                let mut masks = [0u8; 216];
-                for bit in 0..6u32 {
-                    let y = band_y + bit;
-                    if y >= h { break; }
-                    let p = final_rgba.get_pixel(x, y);
-                    if p[3] < 40 { continue; }
-                    let idx = (((p[0] as u32 * 5 + 127) / 255) * 36 + ((p[1] as u32 * 5 + 127) / 255) * 6 + ((p[2] as u32 * 5 + 127) / 255)) as usize;
-                    masks[idx] |= 1 << bit;
-                    used[idx] = true;
-                }
-                for c in 0..216 { if masks[c] != 0 { rows[c].push((x, masks[c])); } }
+    if let Some(gal) = data["forms_gallery"].as_array() {
+        for item in gal {
+            let lbl = item["label"].as_str().unwrap_or("FORM");
+            let u = if shiny_only {
+                item["hd_shiny"].as_str().filter(|s| !s.is_empty())
+                    .or_else(|| item["hd"].as_str().filter(|s| !s.is_empty()))
+                    .or_else(|| item["pixel_shiny"].as_str().filter(|s| !s.is_empty()))
+                    .or_else(|| item["pixel"].as_str()).unwrap_or("")
+            } else {
+                item["hd"].as_str().filter(|s| !s.is_empty())
+                    .or_else(|| item["pixel"].as_str()).unwrap_or("")
+            };
+            if !u.is_empty() {
+                let tag = if shiny_only { format!("{} SHINY", lbl) } else { lbl.to_string() };
+                jobs.push((tag, u.to_string()));
             }
-            let mut first = true;
-            for c in 0..216 {
-                if !used[c] { continue; }
-                if !first { out.push('$'); }
-                first = false;
-                out.push_str(&format!("#{}", c));
-                let mut cx = 0u32;
-                for &(x, mask) in &rows[c] {
-                    if x > cx {
-                        let gap = x - cx;
-                        if gap > 3 { out.push_str(&format!("!{}?", gap)); } else { for _ in 0..gap { out.push('?'); } }
-                    }
-                    out.push((63 + mask) as char);
-                    cx = x + 1;
-                }
-            }
-            out.push('-');
         }
-        out.push_str("\x1b\\");
-        print!("  {}\n\n", out);
-        let _ = io::stdout().flush();
-        return true;
     }
-    false
+    if jobs.is_empty() { return false; }
+
+    let mut loaded: Vec<(String, DynamicImage)> = Vec::new();
+    for chunk in jobs.chunks(8) {
+        let batch: Vec<(String, DynamicImage)> = thread::scope(|s| {
+            let hs: Vec<_> = chunk.iter().map(|(l, u)| {
+                let l = l.clone();
+                let u = u.clone();
+                s.spawn(move || {
+                    let b = fetch_bytes(&u)?;
+                    let img = image::load_from_memory(&b).ok()?;
+                    Some((l, crop_transparent(&img)))
+                })
+            }).collect();
+            hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+        });
+        loaded.extend(batch);
+    }
+    if loaded.is_empty() { return false; }
+
+    let (tw, _) = current_term_dims();
+    let per_row = if tw >= 150 { 4 } else if tw >= 105 { 3 } else if tw >= 68 { 2 } else { 1 };
+    let unit_px: u32 = if loaded.len() <= 2 && tw >= 100 { 300 } else if per_row == 4 { 260 } else if per_row == 3 { 250 } else { 240 };
+    let gap: u32 = 28;
+    let header_h: u32 = 34;
+
+    for (row_idx, chunk) in loaded.chunks(per_row).enumerate() {
+        let cols = chunk.len() as u32;
+        let canvas_w = cols * unit_px + cols.saturating_sub(1) * gap;
+        let canvas_h = header_h + unit_px;
+        let mut comp = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba([0, 0, 0, 0]));
+
+        for (ci, (label, img)) in chunk.iter().enumerate() {
+            let cell_x = ci as u32 * (unit_px + gap);
+            let col = if (row_idx * per_row + ci) % 2 == 0 { theme.primary } else { theme.secondary };
+            let scale = 2u32;
+            let max_chars = (unit_px / (6 * scale)) as usize;
+            let short_lbl: String = label.chars().take(max_chars).collect();
+            let txt_w = short_lbl.chars().count() as u32 * 6 * scale;
+            let tx = cell_x + unit_px.saturating_sub(txt_w) / 2;
+            draw_text(&mut comp, &short_lbl, tx, 8, scale, col);
+
+            let (iw, ih) = img.dimensions();
+            let filter = if iw <= 112 && ih <= 112 { FilterType::Nearest } else { FilterType::Lanczos3 };
+            let resized = img.resize(unit_px, unit_px, filter).to_rgba8();
+            let ox = cell_x + (unit_px - resized.width()) / 2;
+            let oy = header_h + (unit_px - resized.height());
+            for (px, py, p) in resized.enumerate_pixels() {
+                if p[3] > 25 && ox + px < canvas_w && oy + py < canvas_h {
+                    comp.put_pixel(ox + px, oy + py, *p);
+                }
+            }
+        }
+
+        if is_kitty {
+            let mut png_buf = Vec::new();
+            if DynamicImage::ImageRgba8(comp).write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png).is_ok() {
+                let b64 = STANDARD.encode(&png_buf);
+                let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
+                for (i, ch) in chunks.iter().enumerate() {
+                    let more = usize::from(i + 1 < chunks.len());
+                    let s = std::str::from_utf8(ch).unwrap_or("");
+                    if i == 0 { print!("  \x1b_Ga=T,f=100,m={};{}\x1b\\", more, s); }
+                    else { print!("\x1b_Gm={};{}\x1b\\", more, s); }
+                }
+                println!("\n");
+            }
+        } else if is_sixel {
+            let six = encode_sixel_adaptive(&comp);
+            if !six.is_empty() {
+                print!("  {}\n\n", six);
+                let _ = io::stdout().flush();
+            }
+        }
+    }
+    true
 }
 
 fn glyph_5x7(ch: char) -> [u8; 7] {
@@ -568,7 +725,8 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '#' => [0x0A,0x1F,0x0A,0x0A,0x1F,0x0A,0x00], ':' => [0x00,0x04,0x04,0x00,0x04,0x04,0x00], '/' => [0x01,0x02,0x02,0x04,0x08,0x08,0x10],
         '-' => [0x00,0x00,0x00,0x1F,0x00,0x00,0x00], '.' => [0x00,0x00,0x00,0x00,0x00,0x0C,0x0C], ',' => [0x00,0x00,0x00,0x00,0x04,0x04,0x08],
         '(' => [0x02,0x04,0x08,0x08,0x08,0x04,0x02], ')' => [0x08,0x04,0x02,0x02,0x02,0x04,0x08], '%' => [0x18,0x19,0x02,0x04,0x08,0x13,0x03],
-        '!' => [0x04,0x04,0x04,0x04,0x04,0x00,0x04], '|' => [0x04,0x04,0x04,0x04,0x04,0x04,0x04], _   => [0x00; 7],
+        '!' => [0x04,0x04,0x04,0x04,0x04,0x00,0x04], '?' => [0x0E,0x11,0x01,0x06,0x04,0x00,0x04], '|' => [0x04,0x04,0x04,0x04,0x04,0x04,0x04],
+        _   => [0x00; 7],
     }
 }
 
