@@ -8,7 +8,6 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use image::{imageops::FilterType, DynamicImage, GenericImageView, RgbaImage};
 use indicatif::{ProgressBar, ProgressStyle};
-use serde_json::Value;
 
 use crate::audio::{auto_select_track, BgmPlayer, BgmTrack};
 use crate::graphics::{fetch_animated_form_frames, render_image_halfblock, resize_hq};
