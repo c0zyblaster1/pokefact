@@ -2,8 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,12 +14,13 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::audio::{auto_select_track, play_victory_fanfare, BgmPlayer, BgmTrack};
 use crate::graphics::{fetch_animated_form_frames, render_image_halfblock, resize_hq};
 use crate::modes::load_box_names;
 use crate::{
     center_str, defensive_multipliers, fetch_pokemon, get_stat, gmax_signature_move, hp_bar,
-    pad_right, rand_seed, signature_move_for_type, spawn_play_cry, term_width, type_matchups,
-    type_rgb, wrap_text, Capitalize, Rgb,
+    pad_right, rand_seed, signature_move_for_type, spawn_play_cry, term_dims, term_width,
+    type_matchups, type_rgb, wrap_text, Capitalize, Rgb,
 };
 
 #[derive(Clone)]
@@ -66,8 +65,8 @@ impl Weather {
     fn tag(self) -> &'static str {
         match self {
             Weather::None => "CLEAR",
-            Weather::Sun(_) => "SUN (Fire+)",
-            Weather::Rain(_) => "RAIN (Water+)",
+            Weather::Sun(_) => "SUN (Fire 1.5x)",
+            Weather::Rain(_) => "RAIN (Water 1.5x)",
             Weather::Sand(_) => "SANDSTORM",
         }
     }
@@ -81,8 +80,17 @@ struct BattleRecord {
 
 #[derive(Default, Serialize, Deserialize)]
 struct StreakStore {
-    current_streak: u32, best_streak: u32, total_wins: u32, total_losses: u32,
-    current_chain: Vec<BattleRecord>, best_chain: Vec<BattleRecord>, history: Vec<BattleRecord>,
+    current_streak: u32,
+    best_streak: u32,
+    total_wins: u32,
+    total_losses: u32,
+    #[serde(default)]
+    best_tower_floor: u32,
+    #[serde(default)]
+    tower_clears: u32,
+    current_chain: Vec<BattleRecord>,
+    best_chain: Vec<BattleRecord>,
+    history: Vec<BattleRecord>,
 }
 
 #[derive(Clone)]
@@ -92,6 +100,7 @@ struct Fighter {
     atk: i32, def: i32, spa: i32, spd: i32, spe: i32,
     stages: [i32; 5], status: Status, moves: Vec<BattleMove>,
     flash_fire_boost: bool, sitrus_berry: bool, focus_sash: bool,
+    leftovers: bool, choice_specs: bool,
     charging_move: Option<usize>, must_recharge: bool,
     outrage_lock: Option<(usize, u8)>, confused: u8,
     raw_frames: Vec<DynamicImage>, cached_key: (u32, u32, u16), cached_w: usize, cached_frames: Vec<Vec<String>>,
@@ -128,16 +137,30 @@ impl Fighter {
             self.cached_frames.push(rows);
         }
     }
+
+    fn item_summary(&self) -> String {
+        let mut items = Vec::new();
+        if self.focus_sash { items.push("Sash"); }
+        if self.sitrus_berry { items.push("Berry"); }
+        if self.leftovers { items.push("Leftovers"); }
+        if self.choice_specs { items.push("Specs"); }
+        if items.is_empty() { String::new() } else { format!("[{}]", items.join("+")) }
+    }
 }
 
 struct Bag { potions: u8, heals: u8, balls: u8 }
 struct MatchStats { turns: u32, total_dmg: i32, super_hits: u32, crits: u32, caught: u32 }
+enum PaneRow { Sep, Text(String) }
+
+#[derive(Clone, Copy, PartialEq)]
+enum EncounterOutcome { Won, Lost, Fled }
 
 struct StagePose<'a> {
     fx_lines: &'a [String], fx_col: Rgb, msg: &'a str, sub_msg: &'a str,
     log_lines: &'a [String], menu_lines: &'a [String], hide_p: bool, hide_e: bool,
     p_shift: isize, e_shift: isize, p_drop: usize, e_drop: usize, p_hop: usize, e_hop: usize,
-    anim_tick: usize, muted: bool, ranked: bool, streak: u32, weather: Weather,
+    anim_tick: usize, muted: bool, track: BgmTrack, ranked: bool, streak: u32, weather: Weather,
+    header_override: &'a str, hover_range: Option<(usize, usize)>, hover_idx: Option<usize>,
 }
 
 impl<'a> Default for StagePose<'a> {
@@ -146,7 +169,8 @@ impl<'a> Default for StagePose<'a> {
             fx_lines: &[], fx_col: (255, 215, 70), msg: "", sub_msg: "",
             log_lines: &[], menu_lines: &[], hide_p: false, hide_e: false,
             p_shift: 0, e_shift: 0, p_drop: 0, e_drop: 0, p_hop: 0, e_hop: 0,
-            anim_tick: 0, muted: false, ranked: false, streak: 0, weather: Weather::None,
+            anim_tick: 0, muted: false, track: BgmTrack::Gym, ranked: false, streak: 0,
+            weather: Weather::None, header_override: "", hover_range: None, hover_idx: None,
         }
     }
 }
@@ -193,29 +217,21 @@ impl Drop for ScreenGuard {
 fn anim_tick(start: Instant) -> usize { (start.elapsed().as_millis() / 165) as usize }
 fn drain_events() { while event::poll(Duration::from_millis(0)).unwrap_or(false) { let _ = event::read(); } }
 
-fn term_dims() -> (usize, usize) {
-    crossterm::terminal::size()
-        .map(|(w, h)| ((w as usize).max(20), (h as usize).max(12)))
-        .or_else(|_| {
-            terminal_size::terminal_size()
-                .map(|(terminal_size::Width(w), terminal_size::Height(h))| ((w as usize).max(20), (h as usize).max(12)))
-                .ok_or(())
-        })
-        .unwrap_or((80, 26))
-}
-
-fn stage_box_metrics(tw: usize, th: usize) -> (usize, usize, usize, String, bool, bool, bool) {
+fn stage_box_metrics(tw: usize, th: usize) -> (usize, usize, usize, usize, usize, String, bool, bool, bool, bool) {
+    let show_tel = tw >= 120 && th >= 24;
     let is_micro = tw < 38 || th < 17;
-    let is_wide = tw >= 96 && th >= 22;
-    let is_big = tw >= 132 && th >= 32;
-    let box_w = if is_micro { tw.max(20) }
+    let tel_cw: usize = if show_tel { if tw >= 165 { 36 } else { 32 } } else { 0 };
+    let tel_in: usize = if show_tel { tel_cw + 2 } else { 0 };
+    let total_w = if is_micro { tw.max(20) }
+        else if show_tel { tw.saturating_sub(4).clamp(116, 184) }
         else if tw <= 72 { tw.saturating_sub(2).max(34) }
-        else if tw <= 130 { tw.saturating_sub(4).clamp(68, 122) }
-        else { tw.saturating_sub(6).clamp(124, 152) };
-    let inner = box_w.saturating_sub(2);
-    let cw = box_w.saturating_sub(4).max(16);
-    let margin = if is_micro { String::new() } else { " ".repeat(if tw > box_w + 2 { (tw - box_w) / 2 } else { 1 }) };
-    (box_w, inner, cw, margin, is_micro, is_wide, is_big)
+        else { tw.saturating_sub(4).clamp(68, 118) };
+    let left_in = if show_tel { total_w.saturating_sub(tel_in + 3) } else { total_w.saturating_sub(2) };
+    let cw = left_in.saturating_sub(2).max(16);
+    let is_wide = cw >= 78 && th >= 22;
+    let is_big = cw >= 108 && th >= 32;
+    let margin = if is_micro { String::new() } else { " ".repeat(if tw > total_w + 1 { (tw - total_w) / 2 } else { 0 }) };
+    (total_w, left_in, cw, tel_in, tel_cw, margin, show_tel, is_micro, is_wide, is_big)
 }
 
 fn fmt_hud_line(prefix: &str, name: &str, height_m: f32, st: Status, extra: &str, max_w: usize) -> String {
@@ -227,203 +243,10 @@ fn fmt_hud_line(prefix: &str, name: &str, height_m: f32, st: Status, extra: &str
     if compact.chars().count() <= max_w { return pad_right(&compact, max_w); }
     let bare = format!("{}{}", name, st.tag());
     if bare.chars().count() <= max_w { return pad_right(&bare, max_w); }
-    if max_w >= 4 {
-        let cut: String = bare.chars().take(max_w - 1).collect();
-        format!("{}…", cut)
-    } else {
-        bare.chars().take(max_w).collect()
-    }
+    if max_w >= 4 { format!("{}…", bare.chars().take(max_w - 1).collect::<String>()) } else { bare.chars().take(max_w).collect() }
 }
 
 fn visual_scale(height_m: f32) -> f32 { height_m.clamp(0.15, 8.0).powf(0.38) }
-fn note_freq(midi: i32) -> f32 { if midi <= 0 { 0.0 } else { 440.0 * 2.0f32.powf((midi - 69) as f32 / 12.0) } }
-
-fn encode_wav_pcm16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
-    let data_len = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + data_len as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_len).to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-    for &s in samples { out.extend_from_slice(&s.to_le_bytes()); }
-    out
-}
-
-fn synth_battle_bgm_wav() -> Vec<u8> {
-    let sr = 22050u32;
-    let step_len = (sr as f32 * 0.19) as usize;
-    let lead: [i32; 64] = [
-        69,0,72,76,74,0,72,71,69,0,72,74,76,0,0,0, 77,0,76,74,72,0,71,69,68,0,71,74,76,0,0,0,
-        81,0,79,76,77,0,76,74,72,0,76,79,81,0,0,0, 74,0,77,74,72,0,76,72,71,0,74,76,69,0,0,0,
-    ];
-    let bass: [i32; 64] = [
-        45,45,52,45,45,45,52,45,48,48,55,48,48,48,55,48, 41,41,48,41,43,43,50,43,40,40,47,40,44,44,52,44,
-        45,45,52,45,41,41,48,41,48,48,55,48,43,43,50,43, 50,50,57,50,48,48,55,48,40,40,47,44,45,45,52,0,
-    ];
-    let mut samples = Vec::with_capacity(lead.len() * step_len);
-    let mut rng = 0x1234_5678u32;
-    for step in 0..lead.len() {
-        let (lf, bf) = (note_freq(lead[step]), note_freq(bass[step]));
-        let (is_kick, is_snare) = (step % 4 == 0, step % 4 == 2);
-        for i in 0..step_len {
-            let t = i as f32 / sr as f32;
-            let frac = i as f32 / step_len as f32;
-            let atk = (i as f32 / 140.0).min(1.0);
-            let l_sig = if lf > 0.0 { (if (t * lf) % 1.0 < 0.25 { 1.0 } else { -1.0 }) * 0.22 * atk * (1.0 - frac * 0.55).max(0.18) } else { 0.0 };
-            let b_sig = if bf > 0.0 { let p = (t * bf) % 1.0; (if p < 0.5 { 4.0 * p - 1.0 } else { 3.0 - 4.0 * p }) * 0.26 * atk * (1.0 - frac * 0.40).max(0.25) } else { 0.0 };
-            let p_sig = if (is_kick || is_snare) && i < if is_snare { 800 } else { 360 } {
-                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-                (((rng >> 16) as f32 / 32768.0) - 1.0) * (if is_snare { 0.11 } else { 0.08 }) * (1.0 - i as f32 / if is_snare { 800.0 } else { 360.0 })
-            } else { 0.0 };
-            samples.push(((l_sig + b_sig + p_sig).clamp(-0.95, 0.95) * 14500.0) as i16);
-        }
-    }
-    encode_wav_pcm16(&samples, sr)
-}
-
-fn synth_victory_fanfare_wav() -> Vec<u8> {
-    let sr = 22050u32;
-    let mut samples = Vec::new();
-    for &(midi, dur) in &[(72, 0.16), (76, 0.16), (79, 0.16), (84, 0.38), (79, 0.18), (84, 0.78)] {
-        let len = (sr as f32 * dur) as usize;
-        let (f1, f2) = (note_freq(midi), note_freq(midi - 12));
-        for i in 0..len {
-            let t = i as f32 / sr as f32;
-            let env = (i as f32 / 140.0).min(1.0) * (1.0 - (i as f32 / len as f32) * 0.55).max(0.12);
-            let sq = if (t * f1) % 1.0 < 0.3 { 1.0 } else { -1.0 };
-            let harm = if (t * f2) % 1.0 < 0.5 { 0.6 } else { -0.6 };
-            samples.push((((sq * 0.30 + harm * 0.20) * env) * 15500.0) as i16);
-        }
-    }
-    encode_wav_pcm16(&samples, sr)
-}
-
-struct BgmPlayer {
-    running: Arc<AtomicBool>,
-    muted: Arc<AtomicBool>,
-    #[cfg(target_os = "android")]
-    child: Arc<std::sync::Mutex<Option<std::process::Child>>>,
-}
-
-impl BgmPlayer {
-    fn start(initially_muted: bool) -> Self {
-        let (running, muted, wav) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(initially_muted)), synth_battle_bgm_wav());
-        #[cfg(target_os = "android")]
-        let child_slot: Arc<std::sync::Mutex<Option<std::process::Child>>> = Arc::new(std::sync::Mutex::new(None));
-
-        #[cfg(target_os = "android")]
-        {
-            let (run_c, mute_c, child_c) = (Arc::clone(&running), Arc::clone(&muted), Arc::clone(&child_slot));
-            thread::spawn(move || {
-                use std::process::{Command, Stdio};
-                let mut dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-                dir.push(".pokefact_cries");
-                let _ = fs::create_dir_all(&dir);
-                let path = dir.join("pokefact_battle_bgm.wav");
-                if fs::write(&path, &wav).is_err() { return; }
-                let p = path.to_string_lossy().to_string();
-                let bin_opt = if Command::new("play-audio").arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
-                    Some(("play-audio", vec![p.clone()]))
-                } else if Command::new("mpv").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
-                    Some(("mpv", vec!["--no-video".into(), "--really-quiet".into(), p.clone()]))
-                } else { None };
-                let Some((bin, args)) = bin_opt else { return; };
-
-                while run_c.load(Ordering::SeqCst) {
-                    if mute_c.load(Ordering::SeqCst) { thread::sleep(Duration::from_millis(120)); continue; }
-                    let Ok(ch) = Command::new(bin).args(&args).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return; };
-                    if let Ok(mut g) = child_c.lock() { *g = Some(ch); }
-                    loop {
-                        if !run_c.load(Ordering::SeqCst) || mute_c.load(Ordering::SeqCst) {
-                            if let Ok(mut g) = child_c.lock() {
-                                if let Some(ref mut c) = *g { let _ = c.kill(); let _ = c.wait(); }
-                                *g = None;
-                            }
-                            break;
-                        }
-                        let done = child_c.lock().ok().map(|mut g| g.as_mut().map(|c| matches!(c.try_wait(), Ok(Some(_)) | Err(_))).unwrap_or(true)).unwrap_or(true);
-                        if done { if let Ok(mut g) = child_c.lock() { *g = None; } break; }
-                        thread::sleep(Duration::from_millis(80));
-                    }
-                }
-            });
-        }
-
-        #[cfg(not(target_os = "android"))]
-        {
-            let (run_c, mute_c) = (Arc::clone(&running), Arc::clone(&muted));
-            thread::spawn(move || {
-                use rodio::{Decoder, OutputStream, Sink, Source};
-                use std::io::Cursor;
-                let Ok((_stream, handle)) = OutputStream::try_default() else { return; };
-                let Ok(sink) = Sink::try_new(&handle) else { return; };
-                let Ok(source) = Decoder::new(Cursor::new(wav)) else { return; };
-                sink.set_volume(0.35);
-                sink.append(source.repeat_infinite());
-                if mute_c.load(Ordering::SeqCst) { sink.pause(); }
-                let mut was_m = mute_c.load(Ordering::SeqCst);
-                while run_c.load(Ordering::SeqCst) {
-                    let cur_m = mute_c.load(Ordering::SeqCst);
-                    if cur_m != was_m { if cur_m { sink.pause(); } else { sink.play(); } was_m = cur_m; }
-                    thread::sleep(Duration::from_millis(60));
-                }
-                sink.stop();
-            });
-        }
-
-        Self { running, muted, #[cfg(target_os = "android")] child: child_slot }
-    }
-
-    fn toggle_mute(&self) -> bool { let n = !self.muted.load(Ordering::SeqCst); self.muted.store(n, Ordering::SeqCst); n }
-    fn is_muted(&self) -> bool { self.muted.load(Ordering::SeqCst) }
-    fn stop(&self) {
-        self.running.store(false, Ordering::SeqCst);
-        #[cfg(target_os = "android")]
-        if let Ok(mut g) = self.child.lock() { if let Some(ref mut c) = *g { let _ = c.kill(); let _ = c.wait(); } *g = None; }
-    }
-}
-
-impl Drop for BgmPlayer { fn drop(&mut self) { self.stop(); } }
-
-fn play_victory_fanfare(muted: bool) {
-    if muted { return; }
-    let wav = synth_victory_fanfare_wav();
-    thread::spawn(move || {
-        #[cfg(target_os = "android")]
-        {
-            use std::process::{Command, Stdio};
-            let mut dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-            dir.push(".pokefact_cries");
-            let _ = fs::create_dir_all(&dir);
-            let path = dir.join("pokefact_victory_bgm.wav");
-            if fs::write(&path, &wav).is_ok() {
-                let p = path.to_string_lossy().to_string();
-                let _ = Command::new("play-audio").arg(&p).stdout(Stdio::null()).stderr(Stdio::null()).status()
-                    .or_else(|_| Command::new("mpv").args(["--no-video", "--really-quiet", &p]).stdout(Stdio::null()).stderr(Stdio::null()).status());
-            }
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            use rodio::{Decoder, OutputStream, Sink};
-            use std::io::Cursor;
-            if let Ok((_s, h)) = OutputStream::try_default() {
-                if let Ok(sink) = Sink::try_new(&h) {
-                    if let Ok(src) = Decoder::new(Cursor::new(wav)) { sink.set_volume(0.45); sink.append(src); sink.sleep_until_end(); }
-                }
-            }
-        }
-    });
-}
-
 fn streak_path() -> PathBuf { let mut d = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")); d.push(".pokefact_streaks.json"); d }
 fn load_streaks() -> StreakStore { fs::read_to_string(streak_path()).ok().and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default() }
 fn save_streaks(store: &StreakStore) { let _ = fs::write(streak_path(), serde_json::to_string_pretty(store).unwrap_or_default()); }
@@ -449,6 +272,14 @@ fn record_battle_outcome(rec: BattleRecord) -> (u32, u32) {
     (store.current_streak, store.best_streak)
 }
 
+fn record_tower_progress(floor_cleared: u32, beat_boss: bool) -> (u32, u32) {
+    let mut store = load_streaks();
+    if floor_cleared > store.best_tower_floor { store.best_tower_floor = floor_cleared; }
+    if beat_boss { store.tower_clears += 1; }
+    save_streaks(&store);
+    (store.best_tower_floor, store.tower_clears)
+}
+
 fn save_to_box_quiet(data: &Value) {
     let mut path = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     path.push(".pokefact_box.json");
@@ -468,11 +299,12 @@ pub fn show_streak() {
     let wr = if total > 0 { (store.total_wins as f32 / total as f32) * 100.0 } else { 0.0 };
 
     println!("\n{}{}", margin, format!("╭{}╮", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2));
-    println!("{}{} {} {}", margin, bv, center_str("POKEFACT RANKED BATTLE STREAK CARD", cw).truecolor(gold.0, gold.1, gold.2).bold(), bv);
+    println!("{}{} {} {}", margin, bv, center_str("POKEFACT RANKED & TOWER RECORD CARD", cw).truecolor(gold.0, gold.1, gold.2).bold(), bv);
     println!("{}{}", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2));
     println!("{}{} {} {}", margin, bv, pad_right(&format!("CURRENT STREAK : {} WIN(S)", store.current_streak), cw).truecolor(90, 235, 115).bold(), bv);
     println!("{}{} {} {}", margin, bv, pad_right(&format!("HIGHEST STREAK : {} WIN(S)", store.best_streak), cw).truecolor(80, 240, 255).bold(), bv);
     println!("{}{} {} {}", margin, bv, pad_right(&format!("RANKED RECORD  : {}W - {}L ({:.1}% WR)", store.total_wins, store.total_losses, wr), cw).truecolor(230, 235, 245), bv);
+    println!("{}{} {} {}", margin, bv, pad_right(&format!("BATTLE TOWER   : Best Floor {} | Boss Clears: {}", store.best_tower_floor, store.tower_clears), cw).truecolor(255, 180, 90).bold(), bv);
 
     if !store.current_chain.is_empty() {
         println!("{}{}", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2));
@@ -493,7 +325,7 @@ pub fn show_streak() {
         }
     } else {
         println!("{}{}", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2));
-        for w in wrap_text("Start a Ranked Random Battle with: pokefact --battle <your_pokemon>", cw) {
+        for w in wrap_text("Try Ranked: pokefact --battle gengar | Tower: pokefact --tower gengar,charizard,lucario", cw) {
             println!("{}{} {} {}", margin, bv, pad_right(&w, cw).dimmed(), bv);
         }
     }
@@ -648,9 +480,7 @@ pub fn build_optimal_movepool(data: &Value, types: &[String], atk: i32, spa: i32
         for v in arr { if let Some(s) = v.as_str() { learnset.insert(s.to_string()); } }
     }
 
-    let mut seen = HashSet::new();
-    let mut candidates: Vec<(String, &'static str)> = Vec::new();
-
+    let (mut seen, mut candidates) = (HashSet::new(), Vec::new());
     pull_from(SIGNATURES, &learnset, &mut seen, &mut candidates, 3, "SIGN");
     if spa > atk + 15 {
         pull_from(ELITE_SPEC, &learnset, &mut seen, &mut candidates, 9, "META");
@@ -740,7 +570,7 @@ pub fn build_optimal_movepool(data: &Value, types: &[String], atk: i32, spa: i32
     deck
 }
 
-fn build_fighter(data: Value, is_player: bool, shiny: bool) -> Fighter {
+fn build_fighter_scaled(data: Value, is_player: bool, shiny: bool, stat_mul: f32, spe_mul: f32, give_sash: bool, give_berry: bool) -> Fighter {
     let id = data["id"].as_i64().unwrap_or(0);
     let name = data["name"].as_str().unwrap_or("UNKNOWN").to_string();
     let raw_slug = data["raw_slug"].as_str().unwrap_or(&name).to_string();
@@ -752,17 +582,12 @@ fn build_fighter(data: Value, is_player: bool, shiny: bool) -> Fighter {
 
     let bst: i32 = stats.iter().map(|(_, v)| *v).sum();
     let sc = fair_scale_factor(bst);
-    let opp_boost = if is_player { 1.0 } else { 1.24 };
-    let opp_spe_boost = if is_player { 1.0 } else { 1.10 };
     let scaled = |k: &str, mul: f32| -> i32 { ((get_stat(&stats, k) as f32) * sc * mul).round().max(30.0) as i32 };
 
-    let hp_b = scaled("HP", opp_boost);
-    let atk_b = scaled("Attack", opp_boost);
-    let def_b = scaled("Defense", opp_boost);
-    let spa_b = scaled("Sp. Atk", opp_boost);
-    let spd_b = scaled("Sp. Def", opp_boost);
-    let spe_b = scaled("Speed", opp_spe_boost);
-
+    let (hp_b, atk_b, def_b, spa_b, spd_b, spe_b) = (
+        scaled("HP", stat_mul), scaled("Attack", stat_mul), scaled("Defense", stat_mul),
+        scaled("Sp. Atk", stat_mul), scaled("Sp. Def", stat_mul), scaled("Speed", spe_mul),
+    );
     let base_hp = hp_b * 2 + 120;
     let max_hp = if is_gmax { (base_hp as f32 * 1.25).round() as i32 } else { base_hp };
     let (atk, spa) = (atk_b * 2 + 36, spa_b * 2 + 36);
@@ -777,10 +602,15 @@ fn build_fighter(data: Value, is_player: bool, shiny: bool) -> Fighter {
         data, id, name, raw_slug, height_m, types, ability, hp: max_hp, max_hp,
         atk, def: def_b * 2 + 36, spa, spd: spd_b * 2 + 36, spe: spe_b * 2 + 36,
         stages: [0; 5], status: Status::None, moves, flash_fire_boost: false,
-        sitrus_berry: !is_player, focus_sash: !is_player,
+        sitrus_berry: give_berry, focus_sash: give_sash, leftovers: false, choice_specs: false,
         charging_move: None, must_recharge: false, outrage_lock: None, confused: 0,
         raw_frames, cached_key: (0, 0, 0), cached_w: 10, cached_frames: vec![],
     }
+}
+
+fn build_fighter(data: Value, is_player: bool, shiny: bool) -> Fighter {
+    if is_player { build_fighter_scaled(data, true, shiny, 1.0, 1.0, false, false) }
+    else { build_fighter_scaled(data, false, shiny, 1.24, 1.10, true, true) }
 }
 
 fn ability_is(f: &Fighter, key: &str) -> bool { f.ability.to_lowercase().contains(key) }
@@ -799,9 +629,7 @@ fn apply_entry_ability(entering: &Fighter, foe: &mut Fighter, weather: &mut Weat
     } else if ab.contains("intimidate") {
         foe.stages[0] = (foe.stages[0] - 1).clamp(-6, 6);
         Some(format!("{}'s Intimidate cut {}'s Attack (-1)!", entering.name, foe.name))
-    } else {
-        None
-    }
+    } else { None }
 }
 
 fn apply_move_self_drops(f: &mut Fighter, mv_name: &str) -> &'static str {
@@ -853,6 +681,7 @@ fn calc_move_damage(mv: &BattleMove, atk: &Fighter, def: &Fighter, weather: Weat
     let atk_stage = if mv.is_physical { atk.stages[0] } else { atk.stages[2] };
     let def_stage = if mv.is_physical { def.stages[1] } else { def.stages[3] };
     let mut off_val = (if mv.is_physical { atk.atk } else { atk.spa } as f32) * stage_mult(if crit && atk_stage < 0 { 0 } else { atk_stage });
+    if atk.choice_specs { off_val *= if mv.is_physical { 1.15 } else { 1.35 }; }
     if mv.is_physical && atk.status == Status::Burn { off_val *= 0.5; }
     let mut def_val = ((if mv.is_physical { def.def } else { def.spd } as f32) * stage_mult(if crit && def_stage > 0 { 0 } else { def_stage })).max(1.0);
     if matches!(weather, Weather::Sand(_)) && !mv.is_physical && def.types.iter().any(|t| t.eq_ignore_ascii_case("Rock")) { def_val *= 1.5; }
@@ -947,26 +776,132 @@ fn format_stages(stages: &[i32; 5]) -> String {
     parts.join(" ")
 }
 
+fn build_battle_telemetry(player: &Fighter, enemy: &Fighter, pose: &StagePose, tel_cw: usize) -> Vec<PaneRow> {
+    let mut rows: Vec<PaneRow> = Vec::new();
+    let (sp_p, sp_e) = (effective_speed(player), effective_speed(enemy));
+    let pc = type_rgb(player.types.first().map(|s| s.as_str()).unwrap_or("cyan"));
+    let ec = type_rgb(enemy.types.first().map(|s| s.as_str()).unwrap_or("magenta"));
+    let p_short: String = player.name.chars().take(11).collect();
+    let e_short: String = enemy.name.chars().take(11).collect();
+
+    rows.push(PaneRow::Text(center_str("LIVE BATTLE TELEMETRY", tel_cw).truecolor(80, 240, 255).bold().to_string()));
+    rows.push(PaneRow::Sep);
+    rows.push(PaneRow::Text(pad_right("SPEED TELEMETRY", tel_cw).truecolor(255, 215, 70).bold().to_string()));
+    rows.push(PaneRow::Text(pad_right(&format!("YOU {:<11} {:>3} SPE", p_short, sp_p), tel_cw).truecolor(pc.0, pc.1, pc.2).to_string()));
+    rows.push(PaneRow::Text(pad_right(&format!("OPP {:<11} {:>3} SPE", e_short, sp_e), tel_cw).truecolor(ec.0, ec.1, ec.2).to_string()));
+    let sp_verdict = if sp_p > sp_e { format!("YOU MOVE FIRST (+{} SPE)", sp_p - sp_e) }
+        else if sp_e > sp_p { format!("OPP MOVES FIRST (+{} SPE)", sp_e - sp_p) }
+        else { "EXACT SPEED TIE (50/50)".into() };
+    let sp_col = if sp_p >= sp_e { (90, 235, 115) } else { (255, 115, 95) };
+    rows.push(PaneRow::Text(pad_right(&sp_verdict, tel_cw).truecolor(sp_col.0, sp_col.1, sp_col.2).bold().to_string()));
+    rows.push(PaneRow::Sep);
+
+    rows.push(PaneRow::Text(pad_right("FIELD & MODIFIERS", tel_cw).truecolor(255, 215, 70).bold().to_string()));
+    rows.push(PaneRow::Text(pad_right(&format!("Weather: {}", pose.weather.tag()), tel_cw).truecolor(130, 225, 255).to_string()));
+    rows.push(PaneRow::Text(pad_right(&format!("BGM: {}", pose.track.name()), tel_cw).truecolor(190, 175, 240).to_string()));
+    rows.push(PaneRow::Text(pad_right(&format!("YOU: {} {}", player.ability, player.item_summary()), tel_cw).truecolor(205, 215, 230).to_string()));
+    rows.push(PaneRow::Text(pad_right(&format!("OPP: {} {}", enemy.ability, enemy.item_summary()), tel_cw).truecolor(205, 215, 230).to_string()));
+    let (ps, es) = (format_stages(&player.stages), format_stages(&enemy.stages));
+    if !ps.is_empty() { rows.push(PaneRow::Text(pad_right(&format!("YOU Stg: {}", ps), tel_cw).yellow().to_string())); }
+    if !es.is_empty() { rows.push(PaneRow::Text(pad_right(&format!("OPP Stg: {}", es), tel_cw).yellow().to_string())); }
+    rows.push(PaneRow::Sep);
+
+    let (mv_indices, hdr_lbl): (Vec<usize>, &str) = if let Some((s, e)) = pose.hover_range {
+        ((s..e.min(player.moves.len())).collect(), "HOVERED MOVE DAMAGE CALC")
+    } else {
+        let mut ranked_mv: Vec<(usize, i32)> = player.moves.iter().enumerate()
+            .map(|(i, m)| (i, if m.is_status { -1 } else { calc_move_damage(m, player, enemy, pose.weather, false, 0.93).0 }))
+            .collect();
+        ranked_mv.sort_by(|a, b| b.1.cmp(&a.1));
+        (ranked_mv.into_iter().take(4).map(|(i, _)| i).collect(), "PREDICTED MOVE DAMAGE %")
+    };
+
+    rows.push(PaneRow::Text(pad_right(hdr_lbl, tel_cw).truecolor(255, 215, 70).bold().to_string()));
+    for idx in mv_indices {
+        let Some(mv) = player.moves.get(idx) else { continue; };
+        let is_sel = pose.hover_idx == Some(idx);
+        let pfx = if is_sel { "▸" } else { " " };
+        let mc = type_rgb(&mv.mtype);
+        let mshort: String = mv.name.chars().take(12).collect();
+        let line = if mv.is_status {
+            format!("{}{:<12} STATUS ({}%)", pfx, mshort, mv.accuracy)
+        } else {
+            let (dmin, eff, ab) = calc_move_damage(mv, player, enemy, pose.weather, false, 0.85);
+            let (dmax, _, _) = calc_move_damage(mv, player, enemy, pose.weather, false, 1.00);
+            if let Some(abn) = ab {
+                format!("{}{:<12} BLOCK({})", pfx, mshort, abn.chars().take(5).collect::<String>())
+            } else if eff == 0.0 {
+                format!("{}{:<12} IMMUNE 0%", pfx, mshort)
+            } else {
+                let p1 = (dmin as f32 / enemy.max_hp.max(1) as f32 * 100.0).round() as i32;
+                let p2 = (dmax as f32 / enemy.max_hp.max(1) as f32 * 100.0).round() as i32;
+                let et = if eff >= 3.9 { "4x" } else if eff >= 1.9 { "2x" } else if eff <= 0.51 { ".5" } else { "1x" };
+                format!("{}{:<12} {:>2}-{:>3}%[{}]", pfx, mshort, p1.min(999), p2.min(999), et)
+            }
+        };
+        let styled = if is_sel { pad_right(&line, tel_cw).truecolor(255, 240, 130).bold().to_string() }
+            else { pad_right(&line, tel_cw).truecolor(mc.0, mc.1, mc.2).to_string() };
+        rows.push(PaneRow::Text(styled));
+    }
+
+    if let Some(sel_i) = pose.hover_idx {
+        if let Some(mv) = player.moves.get(sel_i) {
+            rows.push(PaneRow::Sep);
+            rows.push(PaneRow::Text(pad_right(&format!("FOCUS: {}", mv.name), tel_cw).truecolor(80, 240, 255).bold().to_string()));
+            if !mv.is_status {
+                let (dmin, eff, ab) = calc_move_damage(mv, player, enemy, pose.weather, false, 0.85);
+                let (dmax, _, _) = calc_move_damage(mv, player, enemy, pose.weather, false, 1.00);
+                let ko = if ab.is_some() || eff == 0.0 { "NO DAMAGE" }
+                    else if dmin >= enemy.hp { "GUARANTEED KO!" }
+                    else if dmax >= enemy.hp { "POSSIBLE KO" }
+                    else if dmin * 2 >= enemy.hp { "2HKO RANGE" }
+                    else { "3HKO+ CHIP" };
+                rows.push(PaneRow::Text(pad_right(&format!("Range: {}-{} HP ({})", dmin, dmax, ko), tel_cw).truecolor(240, 245, 255).to_string()));
+                let prio_s = if mv.priority != 0 { format!(" | Prio {:+}", mv.priority) } else { String::new() };
+                rows.push(PaneRow::Text(pad_right(&format!("Acc: {}% | PP {}/{}{}", mv.accuracy, mv.pp, mv.max_pp, prio_s), tel_cw).dimmed().to_string()));
+            } else {
+                for l in wrap_text(&mv.desc, tel_cw).into_iter().take(2) {
+                    rows.push(PaneRow::Text(pad_right(&l, tel_cw).dimmed().to_string()));
+                }
+            }
+        }
+    } else {
+        rows.push(PaneRow::Sep);
+        rows.push(PaneRow::Text(pad_right("OPP MAX THREAT TO YOU", tel_cw).truecolor(255, 115, 95).bold().to_string()));
+        let mut worst: Option<(i32, i32, String)> = None;
+        for mv in &enemy.moves {
+            if mv.is_status || mv.pp <= 0 { continue; }
+            let (dmin, eff, ab) = calc_move_damage(mv, enemy, player, pose.weather, false, 0.85);
+            let (dmax, _, _) = calc_move_damage(mv, enemy, player, pose.weather, false, 1.00);
+            if ab.is_none() && eff > 0.0 && worst.as_ref().map(|(_, dm, _)| dmax > *dm).unwrap_or(true) {
+                worst = Some((dmin, dmax, mv.name.clone()));
+            }
+        }
+        if let Some((d1, d2, mnm)) = worst {
+            let p1 = (d1 as f32 / player.max_hp.max(1) as f32 * 100.0).round() as i32;
+            let p2 = (d2 as f32 / player.max_hp.max(1) as f32 * 100.0).round() as i32;
+            let mshort: String = mnm.chars().take(12).collect();
+            rows.push(PaneRow::Text(pad_right(&format!("{:<12} {:>2}-{:>3}% HP", mshort, p1.min(999), p2.min(999)), tel_cw).truecolor(255, 130, 110).to_string()));
+        }
+    }
+    rows
+}
+
 fn draw_stage(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, usize, usize), pose: &StagePose) {
     let (tw, th) = term_dims();
-    let (_, inner, cw, margin, is_micro, is_wide, is_big) = stage_box_metrics(tw, th);
+    let (_, left_in, cw, tel_in, tel_cw, margin, show_tel, is_micro, is_wide, is_big) = stage_box_metrics(tw, th);
     let gold = (255, 215, 70);
     let pc = type_rgb(player.types.first().map(|s| s.as_str()).unwrap_or("cyan"));
     let ec = type_rgb(enemy.types.first().map(|s| s.as_str()).unwrap_or("magenta"));
     let bv = "│".truecolor(gold.0, gold.1, gold.2).to_string();
 
-    let mut buf = String::with_capacity(18432);
-    buf.push_str("\x1b[?2026h\x1b[H");
-    buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("╭{}╮", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
-
-    let mode_lbl = if is_micro {
+    let mut left_rows: Vec<PaneRow> = Vec::new();
+    let mode_lbl = if !pose.header_override.is_empty() {
+        if is_wide { format!("{}  |  WEATHER: {}", pose.header_override, pose.weather.tag()) } else { pose.header_override.to_string() }
+    } else if is_micro {
         format!("S:{}", pose.streak)
     } else if is_wide {
-        format!(
-            "{}  |  WEATHER: {}",
-            if pose.ranked { format!("GRANDMASTER RANKED | STREAK: {}", pose.streak) } else { "GRANDMASTER CUSTOM".into() },
-            pose.weather.tag()
-        )
+        format!("{}  |  WEATHER: {}", if pose.ranked { format!("GRANDMASTER RANKED | STREAK: {}", pose.streak) } else { "GRANDMASTER CUSTOM".into() }, pose.weather.tag())
     } else if pose.ranked {
         format!("RANKED | STREAK: {}", pose.streak)
     } else {
@@ -976,42 +911,36 @@ fn draw_stage(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, 
     let top_strip = if mode_lbl.len() + bgm_lbl.len() + 2 <= cw {
         format!("{}{}{}", mode_lbl, " ".repeat(cw - mode_lbl.len() - bgm_lbl.len()), bgm_lbl)
     } else { pad_right(&mode_lbl, cw) };
-    buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, top_strip.truecolor(130, 225, 255).bold(), bv));
-    buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
+    left_rows.push(PaneRow::Text(top_strip.truecolor(130, 225, 255).bold().to_string()));
+    left_rows.push(PaneRow::Sep);
 
-    let item_tag = match (enemy.focus_sash, enemy.sitrus_berry) {
-        (true, true) => "[Sash+Berry]", (true, false) => "[Sash]", (false, true) => "[Berry]", _ => "",
-    };
-
+    let (p_it, e_it) = (player.item_summary(), enemy.item_summary());
     if is_wide {
         let side_w = (cw.saturating_sub(4)) / 2;
         let mid_sp = cw.saturating_sub(side_w * 2);
-        let p_title = fmt_hud_line(&format!("YOU [{}/{}] ", counts.0, counts.1), &player.name, player.height_m, player.status, &format!("({})", player.ability), side_w);
-        let e_title = fmt_hud_line(&format!("OPP [{}/{}] ", counts.2, counts.3), &enemy.name, enemy.height_m, enemy.status, &format!("({}) {}", enemy.ability, item_tag), side_w);
-        buf.push_str(&format!("{}{} {}{}{} {}\x1b[K\r\n", margin, bv, p_title.truecolor(pc.0, pc.1, pc.2).bold(), " ".repeat(mid_sp), e_title.truecolor(ec.0, ec.1, ec.2).bold(), bv));
+        let p_title = fmt_hud_line(&format!("YOU [{}/{}] ", counts.0, counts.1), &player.name, player.height_m, player.status, &format!("({}) {}", player.ability, p_it), side_w);
+        let e_title = fmt_hud_line(&format!("OPP [{}/{}] ", counts.2, counts.3), &enemy.name, enemy.height_m, enemy.status, &format!("({}) {}", enemy.ability, e_it), side_w);
+        left_rows.push(PaneRow::Text(format!("{}{}{}", p_title.truecolor(pc.0, pc.1, pc.2).bold(), " ".repeat(mid_sp), e_title.truecolor(ec.0, ec.1, ec.2).bold())));
 
-        let hp_w = if is_big { 22 } else { 15 };
         let (p_hp_s, e_hp_s) = (format!("{}/{}", player.hp, player.max_hp), format!("{}/{}", enemy.hp, enemy.max_hp));
-        let p_st = format_stages(&player.stages);
-        let e_st = format_stages(&enemy.stages);
-        let p_bar = format!("HP {} {}", hp_bar(player.hp, player.max_hp, hp_w), p_hp_s);
-        let e_bar = format!("HP {} {}", hp_bar(enemy.hp, enemy.max_hp, hp_w), e_hp_s);
-        let p_vis = 3 + hp_w + 2 + 1 + p_hp_s.len() + if p_st.is_empty() { 0 } else { 2 + p_st.len().min(side_w.saturating_sub(hp_w + 18)) };
-        let e_vis = 3 + hp_w + 2 + 1 + e_hp_s.len() + if e_st.is_empty() { 0 } else { 2 + e_st.len().min(side_w.saturating_sub(hp_w + 18)) };
-        let p_st_cut: String = p_st.chars().take(side_w.saturating_sub(3 + hp_w + 5 + p_hp_s.len())).collect();
-        let e_st_cut: String = e_st.chars().take(side_w.saturating_sub(3 + hp_w + 5 + e_hp_s.len())).collect();
-        let p_sub = if p_st_cut.is_empty() { p_bar } else { format!("{}  {}", p_bar, p_st_cut.yellow()) };
-        let e_sub = if e_st_cut.is_empty() { e_bar } else { format!("{}  {}", e_bar, e_st_cut.yellow()) };
-        buf.push_str(&format!("{}{} {}{}{}{}{} {}\x1b[K\r\n", margin, bv, p_sub, " ".repeat(side_w.saturating_sub(p_vis)), " ".repeat(mid_sp), e_sub, " ".repeat(side_w.saturating_sub(e_vis)), bv));
+        let hp_w = (if is_big { 22 } else { 15 }).min(side_w.saturating_sub(6 + p_hp_s.len().max(e_hp_s.len())).max(6));
+        let (p_bar, e_bar) = (format!("HP {} {}", hp_bar(player.hp, player.max_hp, hp_w), p_hp_s), format!("HP {} {}", hp_bar(enemy.hp, enemy.max_hp, hp_w), e_hp_s));
+        let (p_base, e_base) = (6 + hp_w + p_hp_s.len(), 6 + hp_w + e_hp_s.len());
+        let p_st_cut: String = format_stages(&player.stages).chars().take(side_w.saturating_sub(p_base + 2)).collect();
+        let e_st_cut: String = format_stages(&enemy.stages).chars().take(side_w.saturating_sub(e_base + 2)).collect();
+        let (p_sub, p_vis) = if p_st_cut.is_empty() { (p_bar, p_base) } else { let n = p_st_cut.chars().count(); (format!("{}  {}", p_bar, p_st_cut.yellow()), p_base + 2 + n) };
+        let (e_sub, e_vis) = if e_st_cut.is_empty() { (e_bar, e_base) } else { let n = e_st_cut.chars().count(); (format!("{}  {}", e_bar, e_st_cut.yellow()), e_base + 2 + n) };
+        left_rows.push(PaneRow::Text(format!("{}{}{}{}{}", p_sub, " ".repeat(side_w.saturating_sub(p_vis)), " ".repeat(mid_sp), e_sub, " ".repeat(side_w.saturating_sub(e_vis)))));
     } else {
-        let hp_w = if is_micro { 5 } else if cw >= 48 { 14 } else { 8 };
-        let e_head = fmt_hud_line(&format!("OPP [{}/{}] ", counts.2, counts.3), &enemy.name, enemy.height_m, enemy.status, item_tag, cw);
-        let e_hp_plain = format!("HP [{}] {}/{}", " ".repeat(hp_w), enemy.hp, enemy.max_hp);
-        let e_st: String = format_stages(&enemy.stages).chars().take(cw.saturating_sub(e_hp_plain.len() + 2)).collect();
-        let e_hp_colored = format!("HP {} {}/{}", hp_bar(enemy.hp, enemy.max_hp, hp_w), enemy.hp, enemy.max_hp);
-        let (e_sub, e_vis_len) = if e_st.is_empty() { (e_hp_colored, e_hp_plain.len()) } else { (format!("{}  {}", e_hp_colored, e_st.yellow()), e_hp_plain.len() + 2 + e_st.len()) };
-        buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, e_head.truecolor(ec.0, ec.1, ec.2).bold(), bv));
-        buf.push_str(&format!("{}{} {}{} {}\x1b[K\r\n", margin, bv, e_sub, " ".repeat(cw.saturating_sub(e_vis_len)), bv));
+        let e_hp_s = format!("{}/{}", enemy.hp, enemy.max_hp);
+        let hp_w = (if is_micro { 4 } else if cw >= 48 { 14 } else { 8 }).min(cw.saturating_sub(6 + e_hp_s.len()).max(3));
+        let e_head = fmt_hud_line(&format!("OPP [{}/{}] ", counts.2, counts.3), &enemy.name, enemy.height_m, enemy.status, &e_it, cw);
+        let e_base = 6 + hp_w + e_hp_s.len();
+        let e_st: String = format_stages(&enemy.stages).chars().take(cw.saturating_sub(e_base + 2)).collect();
+        let e_bar = format!("HP {} {}", hp_bar(enemy.hp, enemy.max_hp, hp_w), e_hp_s);
+        let (e_sub, e_vis) = if e_st.is_empty() { (e_bar, e_base) } else { let n = e_st.chars().count(); (format!("{}  {}", e_bar, e_st.yellow()), e_base + 2 + n) };
+        left_rows.push(PaneRow::Text(e_head.truecolor(ec.0, ec.1, ec.2).bold().to_string()));
+        left_rows.push(PaneRow::Text(format!("{}{}", e_sub, " ".repeat(cw.saturating_sub(e_vis)))));
     }
 
     let msg_rows = wrap_text(pose.msg, cw).len().min(2) + if pose.sub_msg.is_empty() { 0 } else { wrap_text(pose.sub_msg, cw).len().min(2) };
@@ -1025,10 +954,10 @@ fn draw_stage(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, 
     let avail_arena = th.saturating_sub(fixed_overhead);
 
     if avail_arena >= 3 && cw >= 16 {
-        let cap_rows = if is_big { 22 } else if is_wide { 16 } else if is_micro { 6 } else { 12 };
+        let cap_rows = if is_big { 24 } else if is_wide { 18 } else if is_micro { 6 } else { 12 };
         let max_sp_rows = avail_arena.clamp(3, cap_rows);
         let max_px_h = (max_sp_rows * 2) as f32;
-        let max_upscale = if is_big { 2.25f32 } else if is_wide { 1.65 } else if is_micro { 0.85 } else { 1.15 };
+        let max_upscale = if is_big { 2.4f32 } else if is_wide { 1.75 } else if is_micro { 0.85 } else { 1.15 };
 
         let (p_vis, e_vis) = (visual_scale(player.height_m), visual_scale(enemy.height_m));
         let ref_vis = p_vis.max(e_vis).max(0.95);
@@ -1046,8 +975,8 @@ fn draw_stage(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, 
 
         let p_frame_idx = pose.anim_tick % player.cached_frames.len().max(1);
         let e_frame_idx = (pose.anim_tick + 2) % enemy.cached_frames.len().max(1);
-        let p_idle_bob = if player.cached_frames.len() == 1 && (pose.anim_tick / 5) % 2 == 1 { 1 } else { 0 };
-        let e_idle_bob = if enemy.cached_frames.len() == 1 && ((pose.anim_tick + 2) / 5) % 2 == 1 { 1 } else { 0 };
+        let p_idle_bob = usize::from(player.cached_frames.len() == 1 && (pose.anim_tick / 5) % 2 == 1);
+        let e_idle_bob = usize::from(enemy.cached_frames.len() == 1 && ((pose.anim_tick + 2) / 5) % 2 == 1);
 
         let (pw, ew) = (player.cached_w, enemy.cached_w);
         let p_lines: &[String] = if pose.hide_p { &[] } else { &player.cached_frames[p_frame_idx] };
@@ -1066,48 +995,79 @@ fn draw_stage(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, 
             let e_top = arena_h.saturating_sub(e_show_len).saturating_sub(pose.e_hop + e_idle_bob) + pose.e_drop;
             let l_out = r.checked_sub(p_top).filter(|&i| i < p_show_len).map(|i| p_lines[i].clone()).unwrap_or_else(|| " ".repeat(pw));
             let r_out = r.checked_sub(e_top).filter(|&i| i < e_show_len).map(|i| e_lines[i].clone()).unwrap_or_else(|| " ".repeat(ew));
-            buf.push_str(&format!("{}{} {}{}{}{}{} {}\x1b[K\r\n", margin, bv, " ".repeat(p_lp), l_out, " ".repeat(mid_gap), r_out, " ".repeat(e_rp), bv));
+            left_rows.push(PaneRow::Text(format!("{}{}{}{}{}", " ".repeat(p_lp), l_out, " ".repeat(mid_gap), r_out, " ".repeat(e_rp))));
         }
-
         let p_plat = if pose.hide_p { " ".repeat(pw) } else { "═".repeat(pw).truecolor(pc.0 / 2, pc.1 / 2, pc.2 / 2).to_string() };
         let e_plat = if pose.hide_e { " ".repeat(ew) } else { "═".repeat(ew).truecolor(ec.0 / 2, ec.1 / 2, ec.2 / 2).to_string() };
-        buf.push_str(&format!("{}{} {}{}{}{}{} {}\x1b[K\r\n", margin, bv, " ".repeat(p_lp), p_plat, " ".repeat(mid_gap), e_plat, " ".repeat(e_rp), bv));
+        left_rows.push(PaneRow::Text(format!("{}{}{}{}{}", " ".repeat(p_lp), p_plat, " ".repeat(mid_gap), e_plat, " ".repeat(e_rp))));
     }
 
     if !pose.fx_lines.is_empty() {
-        for fx in pose.fx_lines { buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, pad_right(fx, cw).truecolor(pose.fx_col.0, pose.fx_col.1, pose.fx_col.2).bold(), bv)); }
+        for fx in pose.fx_lines {
+            left_rows.push(PaneRow::Text(pad_right(fx, cw).truecolor(pose.fx_col.0, pose.fx_col.1, pose.fx_col.2).bold().to_string()));
+        }
     } else {
-        buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, " ".repeat(cw), bv));
+        left_rows.push(PaneRow::Text(" ".repeat(cw)));
     }
 
     if !is_wide {
-        let hp_w = if is_micro { 5 } else if cw >= 48 { 14 } else { 8 };
-        let p_head = fmt_hud_line(&format!("YOU [{}/{}] ", counts.0, counts.1), &player.name, player.height_m, player.status, &format!("({})", player.ability), cw);
-        let p_hp_plain = format!("HP [{}] {}/{}", " ".repeat(hp_w), player.hp, player.max_hp);
-        let p_st: String = format_stages(&player.stages).chars().take(cw.saturating_sub(p_hp_plain.len() + 2)).collect();
-        let p_hp_colored = format!("HP {} {}/{}", hp_bar(player.hp, player.max_hp, hp_w), player.hp, player.max_hp);
-        let (p_sub, p_vis_len) = if p_st.is_empty() { (p_hp_colored, p_hp_plain.len()) } else { (format!("{}  {}", p_hp_colored, p_st.yellow()), p_hp_plain.len() + 2 + p_st.len()) };
-        buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, p_head.truecolor(pc.0, pc.1, pc.2).bold(), bv));
-        buf.push_str(&format!("{}{} {}{} {}\x1b[K\r\n", margin, bv, p_sub, " ".repeat(cw.saturating_sub(p_vis_len)), bv));
+        let p_hp_s = format!("{}/{}", player.hp, player.max_hp);
+        let hp_w = (if is_micro { 4 } else if cw >= 48 { 14 } else { 8 }).min(cw.saturating_sub(6 + p_hp_s.len()).max(3));
+        let p_head = fmt_hud_line(&format!("YOU [{}/{}] ", counts.0, counts.1), &player.name, player.height_m, player.status, &format!("({}) {}", player.ability, p_it), cw);
+        let p_base = 6 + hp_w + p_hp_s.len();
+        let p_st: String = format_stages(&player.stages).chars().take(cw.saturating_sub(p_base + 2)).collect();
+        let p_bar = format!("HP {} {}", hp_bar(player.hp, player.max_hp, hp_w), p_hp_s);
+        let (p_sub, p_vis) = if p_st.is_empty() { (p_bar, p_base) } else { let n = p_st.chars().count(); (format!("{}  {}", p_bar, p_st.yellow()), p_base + 2 + n) };
+        left_rows.push(PaneRow::Text(p_head.truecolor(pc.0, pc.1, pc.2).bold().to_string()));
+        left_rows.push(PaneRow::Text(format!("{}{}", p_sub, " ".repeat(cw.saturating_sub(p_vis)))));
     }
 
-    buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
-    for line in wrap_text(pose.msg, cw).into_iter().take(2) { buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, pad_right(&line, cw).truecolor(242, 246, 255).bold(), bv)); }
+    left_rows.push(PaneRow::Sep);
+    for line in wrap_text(pose.msg, cw).into_iter().take(2) { left_rows.push(PaneRow::Text(pad_right(&line, cw).truecolor(242, 246, 255).bold().to_string())); }
     if !pose.sub_msg.is_empty() {
-        for line in wrap_text(pose.sub_msg, cw).into_iter().take(2) { buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, pad_right(&line, cw).truecolor(170, 195, 225), bv)); }
+        for line in wrap_text(pose.sub_msg, cw).into_iter().take(2) { left_rows.push(PaneRow::Text(pad_right(&line, cw).truecolor(170, 195, 225).to_string())); }
     }
     if !visible_logs.is_empty() {
-        buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
+        left_rows.push(PaneRow::Sep);
         for lg in visible_logs {
-            for line in wrap_text(lg, cw).into_iter().take(2) { buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, pad_right(&line, cw).truecolor(185, 202, 220), bv)); }
+            for line in wrap_text(lg, cw).into_iter().take(2) { left_rows.push(PaneRow::Text(pad_right(&line, cw).truecolor(185, 202, 220).to_string())); }
         }
     }
+    let menu_insert_pos = left_rows.len();
     if !pose.menu_lines.is_empty() {
-        buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
-        for ml in pose.menu_lines { buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, ml, bv)); }
+        left_rows.push(PaneRow::Sep);
+        for ml in pose.menu_lines { left_rows.push(PaneRow::Text(ml.clone())); }
     }
 
-    buf.push_str(&format!("{}{}\x1b[K\r\n\x1b[J\x1b[?2026l", margin, format!("╰{}╯", "─".repeat(inner)).truecolor(gold.0, gold.1, gold.2)));
+    let mut buf = String::with_capacity(22528);
+    buf.push_str("\x1b[?2026h\x1b[H");
+    if show_tel {
+        let mut right_rows = build_battle_telemetry(player, enemy, pose, tel_cw);
+        let total_rows = left_rows.len().max(right_rows.len());
+        while left_rows.len() < total_rows { left_rows.insert(menu_insert_pos, PaneRow::Text(" ".repeat(cw))); }
+        while right_rows.len() < total_rows { right_rows.push(PaneRow::Text(" ".repeat(tel_cw))); }
+
+        let top = format!("╭{}┬{}╮", "─".repeat(left_in), "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
+        buf.push_str(&format!("{}{}\x1b[K\r\n", margin, top));
+        for i in 0..total_rows {
+            match (&left_rows[i], &right_rows[i]) {
+                (PaneRow::Sep, PaneRow::Sep) => buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┼{}┤", "─".repeat(left_in), "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2))),
+                (PaneRow::Sep, PaneRow::Text(r)) => buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2), r, bv)),
+                (PaneRow::Text(l), PaneRow::Sep) => buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, l, format!("├{}┤", "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2))),
+                (PaneRow::Text(l), PaneRow::Text(r)) => buf.push_str(&format!("{}{} {} {} {} {}\x1b[K\r\n", margin, bv, l, bv, r, bv)),
+            }
+        }
+        buf.push_str(&format!("{}{}\x1b[K\r\n\x1b[J\x1b[?2026l", margin, format!("╰{}┴{}╯", "─".repeat(left_in), "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2)));
+    } else {
+        buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("╭{}╮", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2)));
+        for row in &left_rows {
+            match row {
+                PaneRow::Sep => buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2))),
+                PaneRow::Text(l) => buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, l, bv)),
+            }
+        }
+        buf.push_str(&format!("{}{}\x1b[K\r\n\x1b[J\x1b[?2026l", margin, format!("╰{}╯", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2)));
+    }
     let mut out = io::stdout();
     let _ = out.write_all(buf.as_bytes());
     let _ = out.flush();
@@ -1116,13 +1076,19 @@ fn draw_stage(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, 
 fn wait_key_animated(
     player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, usize, usize),
     msg: &str, sub_msg: &str, log_lines: &[String], menu_lines: &[String],
-    bgm: &BgmPlayer, ranked: bool, streak: u32, weather: Weather, anim_start: Instant,
+    bgm: &BgmPlayer, ranked: bool, streak: u32, weather: Weather,
+    header_override: &str, hover_range: Option<(usize, usize)>, hover_idx: Option<usize>,
+    allow_enter: bool, anim_start: Instant,
 ) -> Option<KeyCode> {
     let (mut last_tick, mut force_draw) = (usize::MAX, true);
     loop {
         let cur_tick = anim_tick(anim_start);
         if force_draw || cur_tick != last_tick {
-            let pose = StagePose { msg, sub_msg, log_lines, menu_lines, anim_tick: cur_tick, muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() };
+            let pose = StagePose {
+                msg, sub_msg, log_lines, menu_lines, anim_tick: cur_tick,
+                muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather,
+                header_override, hover_range, hover_idx, ..Default::default()
+            };
             draw_stage(player, enemy, counts, &pose);
             last_tick = cur_tick;
             force_draw = false;
@@ -1133,7 +1099,7 @@ fn wait_key_animated(
                     Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                         if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')) { return None; }
                         if matches!(k.code, KeyCode::Char('m') | KeyCode::Char('M')) { bgm.toggle_mute(); force_draw = true; continue; }
-                        if matches!(k.code, KeyCode::Enter) { continue; }
+                        if !allow_enter && matches!(k.code, KeyCode::Enter) { continue; }
                         return Some(k.code);
                     }
                     Event::Resize(_, _) => { force_draw = true; }
@@ -1171,15 +1137,15 @@ fn build_attack_fx(mtype: &str, is_status: bool, p_attacking: bool, step: usize,
     vec![format!("{} {}", pad, top), format!("{}{}", pad, mid), format!("{} {}", pad, bot)]
 }
 
-fn animate_attack(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, usize, usize), mv: &BattleMove, attacker_name: &str, p_attacking: bool, bgm: &BgmPlayer, ranked: bool, streak: u32, weather: Weather, anim_start: Instant) {
+fn animate_attack(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, usize, usize), mv: &BattleMove, attacker_name: &str, p_attacking: bool, bgm: &BgmPlayer, ranked: bool, streak: u32, weather: Weather, hdr: &str, anim_start: Instant) {
     let (tw, th) = term_dims();
-    let (_, _, cw, _, _, _, _) = stage_box_metrics(tw, th);
+    let (_, _, cw, _, _, _, _, _, _, _) = stage_box_metrics(tw, th);
     let col = type_rgb(&mv.mtype);
     let cat = if mv.is_status { "Status" } else if mv.is_physical { "Phys" } else { "Spec" };
     let msg = format!("[{}] {} used {}! ({}/{} {}BP)", if p_attacking { "YOU" } else { "OPPONENT" }, attacker_name, mv.name, mv.mtype, cat, mv.power);
     let sub = format!("Effect: {}", mv.desc);
 
-    draw_stage(player, enemy, counts, &StagePose { msg: &msg, sub_msg: &sub, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+    draw_stage(player, enemy, counts, &StagePose { msg: &msg, sub_msg: &sub, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
     thread::sleep(Duration::from_millis(240));
     for step in 0..6 {
         let fx = build_attack_fx(&mv.mtype, mv.is_status, p_attacking, step, cw);
@@ -1189,16 +1155,16 @@ fn animate_attack(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usi
             fx_lines: &fx, fx_col: col, msg: &msg, sub_msg: &sub, p_shift, e_shift,
             p_hop: usize::from(p_attacking && mv.is_status && step % 2 == 1),
             e_hop: usize::from(!p_attacking && mv.is_status && step % 2 == 1),
-            anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default()
+            anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default()
         });
         thread::sleep(Duration::from_millis(if step == 5 { 340 } else { 155 }));
     }
     drain_events();
 }
 
-fn animate_damage(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, usize, usize), target_is_enemy: bool, dmg: i32, msg: &str, sub: &str, bgm: &BgmPlayer, ranked: bool, streak: u32, weather: Weather, anim_start: Instant) {
+fn animate_damage(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, usize, usize), target_is_enemy: bool, dmg: i32, msg: &str, sub: &str, bgm: &BgmPlayer, ranked: bool, streak: u32, weather: Weather, hdr: &str, anim_start: Instant) {
     let (tw, th) = term_dims();
-    let (_, _, cw, _, _, _, _) = stage_box_metrics(tw, th);
+    let (_, _, cw, _, _, _, _, _, _, _) = stage_box_metrics(tw, th);
     let fx = vec![center_str(&format!("✖  -{} HP!  ✖", dmg), cw)];
     for blink in 0..4 {
         let (hide, shake) = (blink % 2 == 0, if blink % 2 == 0 { 2isize } else { -2 });
@@ -1206,7 +1172,7 @@ fn animate_damage(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usi
             fx_lines: &fx, fx_col: (255, 95, 95), msg, sub_msg: sub,
             hide_p: !target_is_enemy && hide, hide_e: target_is_enemy && hide,
             p_shift: if !target_is_enemy { shake } else { 0 }, e_shift: if target_is_enemy { shake } else { 0 },
-            anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default()
+            anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default()
         });
         thread::sleep(Duration::from_millis(120));
     }
@@ -1215,7 +1181,7 @@ fn animate_damage(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usi
     for s in 1..=10 {
         let cur = start_hp - ((start_hp - end_hp) * s / 10);
         if target_is_enemy { enemy.hp = cur; } else { player.hp = cur; }
-        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (255, 95, 95), msg, sub_msg: sub, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (255, 95, 95), msg, sub_msg: sub, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
         thread::sleep(Duration::from_millis(65));
     }
     if target_is_enemy { enemy.hp = end_hp; } else { player.hp = end_hp; }
@@ -1223,9 +1189,9 @@ fn animate_damage(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usi
     drain_events();
 }
 
-fn animate_ko(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, usize, usize), enemy_ko: bool, bgm: &BgmPlayer, ranked: bool, streak: u32, weather: Weather, anim_start: Instant) {
+fn animate_ko(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, usize, usize), enemy_ko: bool, bgm: &BgmPlayer, ranked: bool, streak: u32, weather: Weather, hdr: &str, anim_start: Instant) {
     let (tw, th) = term_dims();
-    let (_, _, cw, _, _, _, _) = stage_box_metrics(tw, th);
+    let (_, _, cw, _, _, _, _, _, _, _) = stage_box_metrics(tw, th);
     let (fid, fslug, fname, fcry) = if enemy_ko {
         (enemy.id, enemy.raw_slug.clone(), enemy.name.clone(), enemy.data["cry_url"].as_str().unwrap_or("").to_string())
     } else {
@@ -1234,32 +1200,32 @@ fn animate_ko(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, 
     let cry = if !bgm.is_muted() { spawn_play_cry(fid, fslug, fcry) } else { None };
     let (msg, fx) = (format!("{} fainted!", fname), vec![center_str("✖  KNOCKOUT!  ✖", cw)]);
     for step in 1..=5 {
-        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (255, 80, 80), msg: &msg, p_drop: if !enemy_ko { step } else { 0 }, e_drop: if enemy_ko { step } else { 0 }, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (255, 80, 80), msg: &msg, p_drop: if !enemy_ko { step } else { 0 }, e_drop: if enemy_ko { step } else { 0 }, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
         thread::sleep(Duration::from_millis(150));
     }
-    draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (255, 80, 80), msg: &msg, hide_p: !enemy_ko, hide_e: enemy_ko, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+    draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (255, 80, 80), msg: &msg, hide_p: !enemy_ko, hide_e: enemy_ko, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
     if let Some(h) = cry { let _ = h.join(); }
     thread::sleep(Duration::from_millis(850));
     drain_events();
 }
 
-fn animate_pokeball(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, usize, usize), caught: bool, bgm: &BgmPlayer, ranked: bool, streak: u32, weather: Weather, anim_start: Instant) {
+fn animate_pokeball(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, usize, usize), caught: bool, bgm: &BgmPlayer, ranked: bool, streak: u32, weather: Weather, hdr: &str, anim_start: Instant) {
     let (tw, th) = term_dims();
-    let (_, _, cw, _, _, _, _) = stage_box_metrics(tw, th);
+    let (_, _, cw, _, _, _, _, _, _, _) = stage_box_metrics(tw, th);
     let frames = [("●   (throwing Ultra Ball...)", (255, 220, 70)), ("        ●", (255, 220, 70)), ("                ●", (255, 220, 70)), ("        (o)  *wiggle left*", (255, 215, 70)), ("        (o)  *wiggle right*", (255, 215, 70)), ("        (o)  *wiggle left*", (255, 215, 70))];
     for (i, (fx, col)) in frames.iter().enumerate() {
         let lines = vec![center_str(fx, cw)];
-        draw_stage(player, enemy, counts, &StagePose { fx_lines: &lines, fx_col: *col, msg: "You threw an Ultra Ball!", hide_e: i >= 3, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+        draw_stage(player, enemy, counts, &StagePose { fx_lines: &lines, fx_col: *col, msg: "You threw an Ultra Ball!", hide_e: i >= 3, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
         thread::sleep(Duration::from_millis(if i < 3 { 210 } else { 480 }));
     }
     let (fx, col, msg) = if caught { (vec![center_str("✦ ★ GOTCHA! CAPTURED! ★ ✦", cw)], (90, 235, 115), format!("{} was caught and added to your PC Box!", enemy.name)) } else { (vec![center_str("! IT BROKE FREE !", cw)], (255, 110, 90), format!("Oh no! {} broke free from the Ultra Ball!", enemy.name)) };
-    draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: col, msg: &msg, hide_e: caught, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+    draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: col, msg: &msg, hide_e: caught, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
     thread::sleep(Duration::from_millis(1250));
     drain_events();
 }
 
-fn animate_victory(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, usize, usize), player_won: bool, stats: &MatchStats, bgm: &BgmPlayer, ranked: bool, new_streak: u32, best_streak: u32, weather: Weather, anim_start: Instant) {
-    let was_muted = bgm.is_muted();
+fn animate_victory(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, usize, usize, usize), player_won: bool, stats: &MatchStats, bgm: &BgmPlayer, ranked: bool, new_streak: u32, best_streak: u32, weather: Weather, hdr: &str, custom_footer: Option<&str>, anim_start: Instant) {
+    let (was_muted, track) = (bgm.is_muted(), bgm.track());
     bgm.stop();
     if player_won { play_victory_fanfare(was_muted); }
     let (wid, wslug, wcry, wtype) = if player_won {
@@ -1279,8 +1245,10 @@ fn animate_victory(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, us
         if cur_tick != last_tick {
             let frame_i = (v_start.elapsed().as_millis() / 340) as usize;
             let (tw, th) = term_dims();
-            let (_, _, cw, _, _, _, _) = stage_box_metrics(tw, th);
-            let streak_line = if ranked { format!("RANKED STREAK: {} (BEST: {}) | pokefact --dispstreak", new_streak, best_streak) } else { "Custom Battle Complete | Ranked: pokefact --battle <pokemon>".into() };
+            let (_, _, cw, _, _, _, _, _, _, _) = stage_box_metrics(tw, th);
+            let streak_line = if let Some(cf) = custom_footer { cf.to_string() }
+                else if ranked { format!("RANKED STREAK: {} (BEST: {}) | pokefact --dispstreak", new_streak, best_streak) }
+                else { "Custom Battle Complete | Ranked: pokefact --battle <pokemon>".into() };
             let summary = vec![
                 pad_right(&format!("Turns: {} | Damage: {} HP | Super: {} | Crits: {}", stats.turns, stats.total_dmg, stats.super_hits, stats.crits), cw).truecolor(255, 230, 120).bold().to_string(),
                 pad_right(&streak_line, cw).truecolor(90, 235, 115).bold().to_string(),
@@ -1293,7 +1261,7 @@ fn animate_victory(player: &mut Fighter, enemy: &mut Fighter, counts: (usize, us
                 fx_lines: &fx, fx_col: if player_won { wc } else { (255, 95, 95) },
                 msg: &title, menu_lines: &summary, hide_p: !player_won, hide_e: player_won,
                 p_hop: if player_won { hop } else { 0 }, e_hop: if !player_won { hop } else { 0 },
-                anim_tick: cur_tick, muted: was_muted, ranked, streak: new_streak, weather, ..Default::default()
+                anim_tick: cur_tick, muted: was_muted, track, ranked, streak: new_streak, weather, header_override: hdr, ..Default::default()
             });
             last_tick = cur_tick;
         }
@@ -1327,22 +1295,19 @@ fn resolve_turn_action(
     player: &mut Fighter, enemy: &mut Fighter, p_attacking: bool, move_idx: usize,
     counts: (usize, usize, usize, usize), weather: Weather, stats: &mut MatchStats,
     recent_log: &mut Vec<String>, full_log: &mut Vec<String>,
-    bgm: &BgmPlayer, ranked: bool, streak: u32, anim_start: Instant,
+    bgm: &BgmPlayer, ranked: bool, streak: u32, hdr: &str, anim_start: Instant,
 ) {
     let side = if p_attacking { "YOU" } else { "OPPONENT" };
     let (tw, th) = term_dims();
-    let (_, _, cw, _, _, _, _) = stage_box_metrics(tw, th);
+    let (_, _, cw, _, _, _, _, _, _, _) = stage_box_metrics(tw, th);
 
     let recharge_msg = {
         let atk = if p_attacking { &mut *player } else { &mut *enemy };
-        if atk.must_recharge {
-            atk.must_recharge = false;
-            Some(format!("[{}] {} must recharge this turn!", side, atk.name))
-        } else { None }
+        if atk.must_recharge { atk.must_recharge = false; Some(format!("[{}] {} must recharge this turn!", side, atk.name)) } else { None }
     };
     if let Some(msg) = recharge_msg {
         let fx = vec![center_str("... RECHARGING ...", cw)];
-        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (190, 195, 210), msg: &msg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (190, 195, 210), msg: &msg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
         push_logs(recent_log, full_log, msg);
         thread::sleep(Duration::from_millis(1050));
         drain_events();
@@ -1372,7 +1337,7 @@ fn resolve_turn_action(
     };
     if let Some((msg, fx_t, col)) = blocked {
         let fx = vec![center_str(fx_t, cw)];
-        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: col, msg: &msg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: col, msg: &msg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
         push_logs(recent_log, full_log, msg);
         thread::sleep(Duration::from_millis(1050));
         drain_events();
@@ -1396,7 +1361,7 @@ fn resolve_turn_action(
         Ok(m) => m,
         Err((msg, ctype)) => {
             let fx = vec![center_str("✦ CHARGING ENERGY... ✦", cw)];
-            draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: type_rgb(&ctype), msg: &msg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+            draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: type_rgb(&ctype), msg: &msg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
             push_logs(recent_log, full_log, msg);
             thread::sleep(Duration::from_millis(1100));
             drain_events();
@@ -1405,12 +1370,12 @@ fn resolve_turn_action(
     };
 
     let atk_name = if p_attacking { player.name.clone() } else { enemy.name.clone() };
-    animate_attack(player, enemy, counts, &mv, &atk_name, p_attacking, bgm, ranked, streak, weather, anim_start);
+    animate_attack(player, enemy, counts, &mv, &atk_name, p_attacking, bgm, ranked, streak, weather, hdr, anim_start);
 
     if !mv.target_self && ((r % 100) as i32) >= mv.accuracy {
         let msg = format!("[{}] {} used {} — but it missed!", side, atk_name, mv.name);
         let fx = vec![center_str("MISS!", cw)];
-        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (180, 185, 195), msg: &msg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (180, 185, 195), msg: &msg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
         push_logs(recent_log, full_log, msg);
         thread::sleep(Duration::from_millis(1100));
         drain_events();
@@ -1445,7 +1410,7 @@ fn resolve_turn_action(
             } else { format!("[{}] {} used {} — {} already has a status!", side, atk_name, mv.name, def.name) }
         };
         let fx = vec![center_str("✦ STATUS EFFECT ✦", cw)];
-        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: type_rgb(&mv.mtype), msg: &msg, sub_msg: &mv.desc, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: type_rgb(&mv.mtype), msg: &msg, sub_msg: &mv.desc, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
         push_logs(recent_log, full_log, msg);
         thread::sleep(Duration::from_millis(1150));
         drain_events();
@@ -1463,7 +1428,7 @@ fn resolve_turn_action(
             format!("[{}] {}'s {} blocked {}!", side, def.name, ab, mv.name)
         };
         let fx = vec![center_str("✦ ABILITY BLOCKED! ✦", cw)];
-        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (110, 235, 255), msg: &msg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (110, 235, 255), msg: &msg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
         push_logs(recent_log, full_log, msg);
         thread::sleep(Duration::from_millis(1150));
         drain_events();
@@ -1474,7 +1439,7 @@ fn resolve_turn_action(
         let def_name = if p_attacking { enemy.name.clone() } else { player.name.clone() };
         let msg = format!("[{}] {} used {} — no effect on {}!", side, atk_name, mv.name, def_name);
         let fx = vec![center_str("NO EFFECT (0x)", cw)];
-        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (160, 165, 175), msg: &msg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (160, 165, 175), msg: &msg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
         push_logs(recent_log, full_log, msg);
         thread::sleep(Duration::from_millis(1100));
         drain_events();
@@ -1512,7 +1477,7 @@ fn resolve_turn_action(
     let cat = if mv.is_physical { "Phys" } else { "Spec" };
     let hit_msg = format!("[{}] {} used {} ({}/{} {}BP) -> -{} HP!{}{}{}", side, atk_name, mv.name, mv.mtype, cat, mv.power, dmg, crit_txt, eff_txt, notes);
 
-    animate_damage(player, enemy, counts, p_attacking, dmg, &hit_msg, &mv.desc, bgm, ranked, streak, weather, anim_start);
+    animate_damage(player, enemy, counts, p_attacking, dmg, &hit_msg, &mv.desc, bgm, ranked, streak, weather, hdr, anim_start);
     push_logs(recent_log, full_log, hit_msg);
 
     if p_attacking && enemy.hp > 0 && enemy.sitrus_berry && enemy.hp * 2 <= enemy.max_hp {
@@ -1521,7 +1486,7 @@ fn resolve_turn_action(
         enemy.hp = (enemy.hp + heal).min(enemy.max_hp);
         let bmsg = format!("[OPPONENT] {} ate its Sitrus Berry (+{} HP)!", enemy.name, heal);
         let fx = vec![center_str("✦ SITRUS BERRY HEAL! ✦", cw)];
-        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (90, 235, 115), msg: &bmsg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked, streak, weather, ..Default::default() });
+        draw_stage(player, enemy, counts, &StagePose { fx_lines: &fx, fx_col: (90, 235, 115), msg: &bmsg, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked, streak, weather, header_override: hdr, ..Default::default() });
         push_logs(recent_log, full_log, bmsg);
         thread::sleep(Duration::from_millis(1050));
         drain_events();
@@ -1547,6 +1512,367 @@ fn resolve_turn_action(
     }
 }
 
+fn run_encounter(
+    p_team: &mut Vec<Fighter>, e_team: &mut Vec<Fighter>, bag: &mut Bag, mut opp_restores: u8,
+    bgm: &BgmPlayer, ranked_random: bool, current_streak: u32, header_override: &str,
+    stats: &mut MatchStats, anim_start: Instant, show_end_screen: bool, tower_footer: Option<&str>,
+) -> EncounterOutcome {
+    for f in p_team.iter_mut() {
+        f.stages = [0; 5]; f.charging_move = None; f.must_recharge = false;
+        f.outrage_lock = None; f.confused = 0; f.flash_fire_boost = false;
+    }
+    let Some(mut p_idx) = p_team.iter().position(|f| f.hp > 0) else { return EncounterOutcome::Lost; };
+    let mut e_idx = 0usize;
+    let mut weather = Weather::None;
+    let (mut recent_log, mut full_log) = (Vec::new(), Vec::new());
+
+    push_logs(&mut recent_log, &mut full_log, format!("Battle started: {} vs {}", p_team[p_idx].name, e_team[e_idx].name));
+    if let Some(m) = apply_entry_ability(&p_team[p_idx], &mut e_team[e_idx], &mut weather) { push_logs(&mut recent_log, &mut full_log, m); }
+    if let Some(m) = apply_entry_ability(&e_team[e_idx], &mut p_team[p_idx], &mut weather) { push_logs(&mut recent_log, &mut full_log, m); }
+
+    let mut status_msg = if header_override.is_empty() {
+        format!("Grandmaster challenge! {} vs OPPONENT's {}!", p_team[p_idx].name, e_team[e_idx].name)
+    } else {
+        format!("{} — {} vs {}!", header_override, p_team[p_idx].name, e_team[e_idx].name)
+    };
+    drain_events();
+
+    loop {
+        let p_alive = p_team.iter().filter(|f| f.hp > 0).count();
+        let e_alive = e_team.iter().filter(|f| f.hp > 0).count();
+        let counts = (p_alive, p_team.len(), e_alive, e_team.len());
+        let (tw, th) = term_dims();
+        let (_, _, cw, _, _, _, _, is_micro, _, _) = stage_box_metrics(tw, th);
+
+        enum PlayerAction { Move(usize), Switch(usize), Potion, Heal, Ball, Run }
+
+        let action: PlayerAction = if let Some(ch_m) = p_team[p_idx].charging_move {
+            PlayerAction::Move(ch_m)
+        } else if let Some((lock_m, _)) = p_team[p_idx].outrage_lock {
+            PlayerAction::Move(lock_m)
+        } else if p_team[p_idx].must_recharge {
+            PlayerAction::Move(0)
+        } else {
+            let main_menu = if is_micro {
+                vec![pad_right("[1]ATK [2]BAG [3]SW [4]RUN", cw).truecolor(235, 240, 250).to_string()]
+            } else if cw >= 54 {
+                vec![
+                    pad_right(&format!("[1] FIGHT ({} moves)  [2] BAG ({} items)  [I] INSPECT", p_team[p_idx].moves.len(), bag.potions + bag.heals + bag.balls), cw).truecolor(235, 240, 250).to_string(),
+                    pad_right(&format!("[3] PARTY ({}/{})      [L] FULL LOG       [4] RUN", p_alive, p_team.len()), cw).truecolor(195, 205, 220).to_string(),
+                ]
+            } else {
+                vec![
+                    pad_right(&format!("[1]FIGHT [2]BAG({}) [I]INFO", bag.potions + bag.heals + bag.balls), cw).truecolor(235, 240, 250).to_string(),
+                    pad_right(&format!("[3]TEAM({}/{}) [L]LOG [4]RUN", p_alive, p_team.len()), cw).truecolor(195, 205, 220).to_string(),
+                ]
+            };
+
+            let Some(key) = wait_key_animated(
+                &mut p_team[p_idx], &mut e_team[e_idx], counts, &status_msg, "",
+                &recent_log, &main_menu, bgm, ranked_random, current_streak, weather,
+                header_override, None, None, false, anim_start,
+            ) else { return EncounterOutcome::Fled; };
+
+            let picked = match key {
+                KeyCode::Char('4') | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => Some(PlayerAction::Run),
+                KeyCode::Char('i') | KeyCode::Char('I') => {
+                    let (x4, x2, h, q, imm) = type_matchups(&e_team[e_idx].types);
+                    let mut i_lines = vec![
+                        pad_right(&format!("OPPONENT: {} ({:.1}m) | Types: {}", e_team[e_idx].name, e_team[e_idx].height_m, e_team[e_idx].types.join(" / ")), cw).truecolor(255, 215, 70).bold().to_string(),
+                        pad_right(&format!("Ability: {} | Sash: {} | Berry: {} | Restores: {}", e_team[e_idx].ability, if e_team[e_idx].focus_sash { "Yes" } else { "Used" }, if e_team[e_idx].sitrus_berry { "Yes" } else { "Used" }, opp_restores), cw).truecolor(180, 220, 255).to_string(),
+                    ];
+                    if !x4.is_empty() { i_lines.push(pad_right(&format!("4x Weak: {}", x4.join(", ")), cw).truecolor(255, 80, 80).to_string()); }
+                    if !x2.is_empty() { i_lines.push(pad_right(&format!("2x Weak: {}", x2.join(", ")), cw).truecolor(255, 150, 85).to_string()); }
+                    if !imm.is_empty() { i_lines.push(pad_right(&format!("Immune:  {}", imm.join(", ")), cw).truecolor(110, 235, 255).to_string()); }
+                    let mut res = q; res.extend(h);
+                    if !res.is_empty() { i_lines.push(pad_right(&format!("Resists: {}", res.join(", ")), cw).truecolor(95, 230, 130).to_string()); }
+                    i_lines.push(pad_right("Press any key to return...", cw).dimmed().to_string());
+                    let _ = wait_key_animated(&mut p_team[p_idx], &mut e_team[e_idx], counts, "OPPONENT SCOUTING REPORT", "", &[], &i_lines, bgm, ranked_random, current_streak, weather, header_override, None, None, false, anim_start);
+                    None
+                }
+                KeyCode::Char('l') | KeyCode::Char('L') => {
+                    let take_n = if th >= 32 { 10 } else { 6 };
+                    let mut l_lines: Vec<String> = full_log.iter().rev().take(take_n).rev().map(|s| pad_right(s, cw).truecolor(200, 215, 230).to_string()).collect();
+                    l_lines.push(pad_right("Press any key to return...", cw).dimmed().to_string());
+                    let _ = wait_key_animated(&mut p_team[p_idx], &mut e_team[e_idx], counts, &format!("BATTLE LOG (Last {} events)", full_log.len().min(take_n)), "", &[], &l_lines, bgm, ranked_random, current_streak, weather, header_override, None, None, false, anim_start);
+                    None
+                }
+                KeyCode::Char('1') => {
+                    let (mut page, per_page, mut cursor, mut mv_pick) = (0usize, 4usize, 0usize, None);
+                    loop {
+                        let (tw_m, th_m) = term_dims();
+                        let (_, _, cw_m, _, _, _, _, micro_m, _, _) = stage_box_metrics(tw_m, th_m);
+                        let show_desc = th_m >= 25 && !micro_m;
+                        let (total_pages, start, end, m_lines) = {
+                            let moves = &p_team[p_idx].moves;
+                            let total_pages = ((moves.len() + per_page - 1) / per_page).max(1);
+                            let start = page * per_page;
+                            let end = (start + per_page).min(moves.len());
+                            if cursor >= end.saturating_sub(start) { cursor = 0; }
+                            let mut lines = Vec::new();
+                            let mults = defensive_multipliers(&e_team[e_idx].types);
+                            for (slot, mv) in moves[start..end].iter().enumerate() {
+                                let sel = slot == cursor;
+                                let pfx = if sel { "▸" } else { " " };
+                                let cat = if mv.is_status { "Stat" } else if mv.is_physical { "Phys" } else { "Spec" };
+                                let eff_b = if mv.is_status { "" } else {
+                                    let m = mults.iter().find(|(k, _)| k.eq_ignore_ascii_case(&mv.mtype)).map(|(_, &v)| v).unwrap_or(1.0);
+                                    if m >= 3.9 { " [4x]" } else if m >= 1.9 { " [2x]" } else if m == 0.0 { " [0x]" } else if m <= 0.51 { " [.5x]" } else { "" }
+                                };
+                                let stab = if !mv.is_status && p_team[p_idx].types.iter().any(|t| t.eq_ignore_ascii_case(&mv.mtype)) { "*" } else { "" };
+                                let head = if micro_m { format!("{}[{}]{} {}{}", pfx, slot + 1, mv.name, mv.power, eff_b) }
+                                    else { format!("{}[{}] {}{} ({}/{} {}BP {}/{}PP){}", pfx, slot + 1, mv.name, stab, mv.mtype, cat, mv.power, mv.pp, mv.max_pp, eff_b) };
+                                let mc = type_rgb(&mv.mtype);
+                                let styled = if sel { pad_right(&head, cw_m).truecolor(255, 240, 130).bold().to_string() }
+                                    else { pad_right(&head, cw_m).truecolor(mc.0, mc.1, mc.2).bold().to_string() };
+                                lines.push(styled);
+                                if show_desc { lines.push(pad_right(&format!("    [{}] {}", mv.source, mv.desc), cw_m).dimmed().to_string()); }
+                            }
+                            lines.push(pad_right(&format!("Pg {}/{} | [1-{}] Instant | [↑/↓+Enter] Inspect | [N/P] | [B] Back", page + 1, total_pages, end - start), cw_m).yellow().to_string());
+                            (total_pages, start, end, lines)
+                        };
+                        let hovered = Some(start + cursor);
+                        let Some(mk) = wait_key_animated(
+                            &mut p_team[p_idx], &mut e_team[e_idx], counts,
+                            "Tap [1-4] to attack instantly (* = STAB):", "", &[], &m_lines,
+                            bgm, ranked_random, current_streak, weather, header_override,
+                            Some((start, end)), hovered, true, anim_start,
+                        ) else { break; };
+                        let page_len = end.saturating_sub(start).max(1);
+                        match mk {
+                            KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Esc => break,
+                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Right => { page = (page + 1) % total_pages; cursor = 0; }
+                            KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Left => { page = (page + total_pages - 1) % total_pages; cursor = 0; }
+                            KeyCode::Up | KeyCode::Char('w') | KeyCode::Char('W') => { cursor = (cursor + page_len - 1) % page_len; }
+                            KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('S') => { cursor = (cursor + 1) % page_len; }
+                            KeyCode::Enter => { if start + cursor < end && p_team[p_idx].moves[start + cursor].pp > 0 { mv_pick = Some(PlayerAction::Move(start + cursor)); break; } }
+                            KeyCode::Char(c) if ('1'..='4').contains(&c) => {
+                                let n = (c as u8 - b'1') as usize;
+                                if start + n < end && p_team[p_idx].moves[start + n].pp > 0 { mv_pick = Some(PlayerAction::Move(start + n)); break; }
+                            }
+                            _ => {}
+                        }
+                    }
+                    mv_pick
+                }
+                KeyCode::Char('2') => {
+                    let b_lines = vec![
+                        pad_right(&format!("[1] Super Potion (x{}) — Restores 90 HP", bag.potions), cw).truecolor(90, 235, 115).to_string(),
+                        pad_right(&format!("[2] Full Heal    (x{}) — Cures status condition", bag.heals), cw).truecolor(110, 235, 255).to_string(),
+                        pad_right(&format!("[3] Ultra Ball   (x{}) — Catch Opponent into PC Box", bag.balls), cw).truecolor(255, 145, 95).to_string(),
+                        pad_right("[B] Back", cw).dimmed().to_string(),
+                    ];
+                    match wait_key_animated(&mut p_team[p_idx], &mut e_team[e_idx], counts, "Tap [1-3] to use an item:", "", &[], &b_lines, bgm, ranked_random, current_streak, weather, header_override, None, None, false, anim_start) {
+                        Some(KeyCode::Char('1')) if bag.potions > 0 => Some(PlayerAction::Potion),
+                        Some(KeyCode::Char('2')) if bag.heals > 0 => Some(PlayerAction::Heal),
+                        Some(KeyCode::Char('3')) if bag.balls > 0 => Some(PlayerAction::Ball),
+                        _ => None,
+                    }
+                }
+                KeyCode::Char('3') => {
+                    let mut p_lines = Vec::new();
+                    for (i, f) in p_team.iter().enumerate() {
+                        let tag = if i == p_idx { " [ACTIVE]" } else if f.hp == 0 { " [FAINTED]" } else { "" };
+                        p_lines.push(pad_right(&format!("[{}] {} — {}/{} HP{}{}", i + 1, f.name, f.hp, f.max_hp, f.status.tag(), tag), cw));
+                    }
+                    p_lines.push(pad_right("[B] Back", cw).dimmed().to_string());
+                    match wait_key_animated(&mut p_team[p_idx], &mut e_team[e_idx], counts, "Switch to which Pokemon?", "", &[], &p_lines, bgm, ranked_random, current_streak, weather, header_override, None, None, false, anim_start) {
+                        Some(KeyCode::Char(c)) if ('1'..='6').contains(&c) => {
+                            let i = (c as u8 - b'1') as usize;
+                            if i < p_team.len() && i != p_idx && p_team[i].hp > 0 { Some(PlayerAction::Switch(i)) } else { None }
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let Some(a) = picked else { continue; };
+            a
+        };
+
+        if matches!(action, PlayerAction::Run) {
+            if ranked_random && stats.turns > 1 {
+                record_battle_outcome(BattleRecord {
+                    date: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                    player: p_team[0].name.clone(), opponent: e_team[0].name.clone(),
+                    result: "FLED".into(), turns: stats.turns, dmg: stats.total_dmg,
+                    hp_pct: p_team[p_idx].hp * 100 / p_team[p_idx].max_hp.max(1), ranked: true,
+                });
+            }
+            draw_stage(&mut p_team[p_idx], &mut e_team[e_idx], counts, &StagePose { msg: "You fled from the arena!", anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked: ranked_random, streak: current_streak, weather, header_override, ..Default::default() });
+            thread::sleep(Duration::from_millis(850));
+            return EncounterOutcome::Fled;
+        }
+
+        let opp_decision = choose_champion_action(e_team, e_idx, &p_team[p_idx], opp_restores, weather);
+        let mut opp_acted = false;
+        let opp_move_idx = match opp_decision {
+            OppDecision::Switch(new_e) => {
+                e_team[e_idx].stages = [0; 5]; e_team[e_idx].charging_move = None; e_team[e_idx].outrage_lock = None;
+                e_idx = new_e;
+                if let Some(m) = apply_entry_ability(&e_team[e_idx], &mut p_team[p_idx], &mut weather) { push_logs(&mut recent_log, &mut full_log, m); }
+                let smsg = format!("[OPPONENT] Switched to {}!", e_team[e_idx].name);
+                draw_stage(&mut p_team[p_idx], &mut e_team[e_idx], counts, &StagePose { msg: &smsg, e_hop: 1, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked: ranked_random, streak: current_streak, weather, header_override, ..Default::default() });
+                push_logs(&mut recent_log, &mut full_log, smsg);
+                thread::sleep(Duration::from_millis(950));
+                drain_events();
+                opp_acted = true;
+                0
+            }
+            OppDecision::FullRestore => {
+                opp_restores -= 1;
+                e_team[e_idx].hp = (e_team[e_idx].hp + 185).min(e_team[e_idx].max_hp);
+                e_team[e_idx].status = Status::None;
+                let hmsg = format!("[OPPONENT] Used Full Restore on {} (+185 HP & cured)!", e_team[e_idx].name);
+                let fx = vec![center_str("✦ OPPONENT FULL RESTORE! ✦", cw)];
+                draw_stage(&mut p_team[p_idx], &mut e_team[e_idx], counts, &StagePose { fx_lines: &fx, fx_col: (90, 235, 115), msg: &hmsg, e_hop: 1, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked: ranked_random, streak: current_streak, weather, header_override, ..Default::default() });
+                push_logs(&mut recent_log, &mut full_log, hmsg);
+                thread::sleep(Duration::from_millis(1100));
+                drain_events();
+                opp_acted = true;
+                0
+            }
+            OppDecision::Move(m) => m,
+        };
+
+        match action {
+            PlayerAction::Switch(new_i) => {
+                p_team[p_idx].stages = [0; 5]; p_team[p_idx].charging_move = None; p_team[p_idx].outrage_lock = None;
+                p_idx = new_i;
+                if let Some(m) = apply_entry_ability(&p_team[p_idx], &mut e_team[e_idx], &mut weather) { push_logs(&mut recent_log, &mut full_log, m); }
+                let sw_msg = format!("[YOU] Go, {}!", p_team[p_idx].name);
+                draw_stage(&mut p_team[p_idx], &mut e_team[e_idx], counts, &StagePose { msg: &sw_msg, p_hop: 1, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked: ranked_random, streak: current_streak, weather, header_override, ..Default::default() });
+                push_logs(&mut recent_log, &mut full_log, sw_msg);
+                thread::sleep(Duration::from_millis(900));
+                drain_events();
+                if !opp_acted { resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], false, opp_move_idx, counts, weather, stats, &mut recent_log, &mut full_log, bgm, ranked_random, current_streak, header_override, anim_start); }
+            }
+            PlayerAction::Potion => {
+                bag.potions -= 1;
+                p_team[p_idx].hp = (p_team[p_idx].hp + 90).min(p_team[p_idx].max_hp);
+                let fx = vec![center_str("✦ +90 HP RESTORED! ✦", cw)];
+                let msg = format!("[YOU] Used Super Potion on {}!", p_team[p_idx].name);
+                draw_stage(&mut p_team[p_idx], &mut e_team[e_idx], counts, &StagePose { fx_lines: &fx, fx_col: (90, 235, 115), msg: &msg, p_hop: 1, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked: ranked_random, streak: current_streak, weather, header_override, ..Default::default() });
+                push_logs(&mut recent_log, &mut full_log, msg);
+                thread::sleep(Duration::from_millis(1050));
+                drain_events();
+                if !opp_acted { resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], false, opp_move_idx, counts, weather, stats, &mut recent_log, &mut full_log, bgm, ranked_random, current_streak, header_override, anim_start); }
+            }
+            PlayerAction::Heal => {
+                bag.heals -= 1;
+                p_team[p_idx].status = Status::None;
+                let fx = vec![center_str("✦ STATUS CURED! ✦", cw)];
+                let msg = format!("[YOU] {}'s status was cured!", p_team[p_idx].name);
+                draw_stage(&mut p_team[p_idx], &mut e_team[e_idx], counts, &StagePose { fx_lines: &fx, fx_col: (110, 235, 255), msg: &msg, p_hop: 1, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), track: bgm.track(), ranked: ranked_random, streak: current_streak, weather, header_override, ..Default::default() });
+                push_logs(&mut recent_log, &mut full_log, msg);
+                thread::sleep(Duration::from_millis(1050));
+                drain_events();
+                if !opp_acted { resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], false, opp_move_idx, counts, weather, stats, &mut recent_log, &mut full_log, bgm, ranked_random, current_streak, header_override, anim_start); }
+            }
+            PlayerAction::Ball => {
+                bag.balls -= 1;
+                let hp_factor = 1.0 - (e_team[e_idx].hp as f32 / e_team[e_idx].max_hp as f32);
+                let st_bonus = if e_team[e_idx].status != Status::None { 0.18 } else { 0.0 };
+                let caught = (rand_seed() % 100) < ((0.10 + hp_factor * 0.58 + st_bonus) * 100.0).clamp(10.0, 88.0) as u32;
+                animate_pokeball(&mut p_team[p_idx], &mut e_team[e_idx], counts, caught, bgm, ranked_random, current_streak, weather, header_override, anim_start);
+                if caught {
+                    stats.caught += 1;
+                    save_to_box_quiet(&e_team[e_idx].data);
+                    e_team[e_idx].hp = 0;
+                    push_logs(&mut recent_log, &mut full_log, format!("[YOU] Caught {}!", e_team[e_idx].name));
+                } else {
+                    push_logs(&mut recent_log, &mut full_log, format!("[YOU] {} broke free!", e_team[e_idx].name));
+                    if !opp_acted { resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], false, opp_move_idx, counts, weather, stats, &mut recent_log, &mut full_log, bgm, ranked_random, current_streak, header_override, anim_start); }
+                }
+            }
+            PlayerAction::Move(p_mv) => {
+                if opp_acted {
+                    resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], true, p_mv, counts, weather, stats, &mut recent_log, &mut full_log, bgm, ranked_random, current_streak, header_override, anim_start);
+                } else {
+                    let (p_prio, e_prio) = (p_team[p_idx].moves[p_mv].priority, e_team[e_idx].moves[opp_move_idx].priority);
+                    let p_first = if p_prio != e_prio { p_prio > e_prio } else { effective_speed(&p_team[p_idx]) >= effective_speed(&e_team[e_idx]) };
+                    if p_first {
+                        resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], true, p_mv, counts, weather, stats, &mut recent_log, &mut full_log, bgm, ranked_random, current_streak, header_override, anim_start);
+                        if e_team[e_idx].hp > 0 && p_team[p_idx].hp > 0 { resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], false, opp_move_idx, counts, weather, stats, &mut recent_log, &mut full_log, bgm, ranked_random, current_streak, header_override, anim_start); }
+                    } else {
+                        resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], false, opp_move_idx, counts, weather, stats, &mut recent_log, &mut full_log, bgm, ranked_random, current_streak, header_override, anim_start);
+                        if p_team[p_idx].hp > 0 && e_team[e_idx].hp > 0 { resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], true, p_mv, counts, weather, stats, &mut recent_log, &mut full_log, bgm, ranked_random, current_streak, header_override, anim_start); }
+                    }
+                }
+            }
+            PlayerAction::Run => unreachable!(),
+        }
+
+        for is_p in [true, false] {
+            let f = if is_p { &mut p_team[p_idx] } else { &mut e_team[e_idx] };
+            if f.hp == 0 { continue; }
+            if f.leftovers && f.hp < f.max_hp { f.hp = (f.hp + (f.max_hp / 16).max(8)).min(f.max_hp); }
+            if matches!(weather, Weather::Sand(_)) && !f.types.iter().any(|t| matches!(t.to_lowercase().as_str(), "rock" | "ground" | "steel")) {
+                f.hp = (f.hp - (f.max_hp / 16).max(1)).max(0);
+            }
+            match f.status {
+                Status::Burn => f.hp = (f.hp - (f.max_hp / 16).max(1)).max(0),
+                Status::Poison(n) => { f.hp = (f.hp - (f.max_hp * (n as i32) / 16).max(1)).max(0); f.status = Status::Poison(n.saturating_add(1).min(6)); }
+                _ => {}
+            }
+        }
+        weather = match weather {
+            Weather::Sun(n) if n > 1 => Weather::Sun(n - 1),
+            Weather::Rain(n) if n > 1 => Weather::Rain(n - 1),
+            Weather::Sand(n) if n > 1 => Weather::Sand(n - 1),
+            _ => Weather::None,
+        };
+
+        let mut opp_switched = false;
+        if e_team[e_idx].hp == 0 {
+            animate_ko(&mut p_team[p_idx], &mut e_team[e_idx], counts, true, bgm, ranked_random, current_streak, weather, header_override, anim_start);
+            if let Some(next_e) = e_team.iter().position(|f| f.hp > 0) {
+                e_idx = next_e;
+                if let Some(m) = apply_entry_ability(&e_team[e_idx], &mut p_team[p_idx], &mut weather) { push_logs(&mut recent_log, &mut full_log, m); }
+                status_msg = format!("OPPONENT sent out {}!", e_team[e_idx].name);
+                opp_switched = true;
+            } else {
+                if show_end_screen {
+                    let hp_pct = (p_team[p_idx].hp * 100 / p_team[p_idx].max_hp.max(1)).clamp(0, 100);
+                    let (new_s, best_s) = record_battle_outcome(BattleRecord {
+                        date: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                        player: p_team[0].name.clone(), opponent: e_team[0].name.clone(),
+                        result: if stats.caught > 0 { "CAUGHT".into() } else { "WIN".into() },
+                        turns: stats.turns, dmg: stats.total_dmg, hp_pct, ranked: ranked_random,
+                    });
+                    animate_victory(&mut p_team[p_idx], &mut e_team[e_idx], (p_alive, counts.1, 0, counts.3), true, stats, bgm, ranked_random, new_s, best_s, weather, header_override, tower_footer, anim_start);
+                }
+                return EncounterOutcome::Won;
+            }
+        }
+
+        if p_team[p_idx].hp == 0 {
+            animate_ko(&mut p_team[p_idx], &mut e_team[e_idx], counts, false, bgm, ranked_random, current_streak, weather, header_override, anim_start);
+            if let Some(next_p) = p_team.iter().position(|f| f.hp > 0) {
+                p_idx = next_p;
+                if let Some(m) = apply_entry_ability(&p_team[p_idx], &mut e_team[e_idx], &mut weather) { push_logs(&mut recent_log, &mut full_log, m); }
+                status_msg = format!("You sent out {}!", p_team[p_idx].name);
+            } else {
+                if show_end_screen {
+                    let (new_s, best_s) = record_battle_outcome(BattleRecord {
+                        date: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                        player: p_team[0].name.clone(), opponent: e_team[0].name.clone(),
+                        result: "LOSS".into(), turns: stats.turns, dmg: stats.total_dmg, hp_pct: 0, ranked: ranked_random,
+                    });
+                    animate_victory(&mut p_team[p_idx], &mut e_team[e_idx], (0, counts.1, e_alive, counts.3), false, stats, bgm, ranked_random, new_s, best_s, weather, header_override, tower_footer, anim_start);
+                } else {
+                    animate_victory(&mut p_team[p_idx], &mut e_team[e_idx], (0, counts.1, e_alive, counts.3), false, stats, bgm, false, 0, 0, weather, header_override, tower_footer, anim_start);
+                }
+                return EncounterOutcome::Lost;
+            }
+        } else if !opp_switched {
+            status_msg = format!("Turn {} — What will {} do?", stats.turns + 1, p_team[p_idx].name);
+        }
+
+        stats.turns += 1;
+    }
+}
+
 fn parse_team_arg(arg: &str) -> Vec<String> {
     if arg == "--box" {
         let names = load_box_names();
@@ -1555,7 +1881,7 @@ fn parse_team_arg(arg: &str) -> Vec<String> {
     arg.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(6).collect()
 }
 
-pub fn run_fight_mode(p1_spec: Option<&str>, p2_spec: Option<&str>, start_muted: bool, shiny_mode: bool) {
+pub fn run_fight_mode(p1_spec: Option<&str>, p2_spec: Option<&str>, start_muted: bool, shiny_mode: bool, bgm_override: Option<BgmTrack>) {
     let ranked_random = p2_spec.is_none();
     let p1_names = match p1_spec {
         Some(s) => parse_team_arg(s),
@@ -1588,338 +1914,258 @@ pub fn run_fight_mode(p1_spec: Option<&str>, p2_spec: Option<&str>, start_muted:
         return;
     }
 
-    let _guard = ScreenGuard::enter();
-    let bgm = BgmPlayer::start(start_muted);
     let current_streak = load_streaks().current_streak;
+    let track = bgm_override.unwrap_or_else(|| auto_select_track(&e_team[0].types, current_streak, false, ranked_random));
+    let _guard = ScreenGuard::enter();
+    let bgm = BgmPlayer::start(track, start_muted);
+    let mut bag = Bag { potions: 1, heals: 1, balls: 2 };
+    let mut stats = MatchStats { turns: 1, total_dmg: 0, super_hits: 0, crits: 0, caught: 0 };
     let anim_start = Instant::now();
 
-    let (mut p_idx, mut e_idx) = (0usize, 0usize);
-    let mut bag = Bag { potions: 1, heals: 1, balls: 2 };
-    let mut opp_restores: u8 = 2;
-    let mut weather = Weather::None;
-    let mut stats = MatchStats { turns: 1, total_dmg: 0, super_hits: 0, crits: 0, caught: 0 };
-    let (mut recent_log, mut full_log) = (Vec::new(), Vec::new());
+    let _ = run_encounter(&mut p_team, &mut e_team, &mut bag, 2, &bgm, ranked_random, current_streak, "", &mut stats, anim_start, true, None);
+}
 
-    push_logs(&mut recent_log, &mut full_log, format!("Battle started: {} vs {}", p_team[p_idx].name, e_team[e_idx].name));
-    if let Some(m) = apply_entry_ability(&p_team[p_idx], &mut e_team[e_idx], &mut weather) { push_logs(&mut recent_log, &mut full_log, m); }
-    if let Some(m) = apply_entry_ability(&e_team[e_idx], &mut p_team[p_idx], &mut weather) { push_logs(&mut recent_log, &mut full_log, m); }
+fn draw_tower_intermission(title: &str, lines: &[String], footer: &str, accent: Rgb) {
+    let (tw, th) = term_dims();
+    let box_w = tw.saturating_sub(4).clamp(36, 98);
+    let (inner, cw) = (box_w - 2, box_w - 4);
+    let margin = " ".repeat(tw.saturating_sub(box_w) / 2);
+    let bv = "│".truecolor(accent.0, accent.1, accent.2).to_string();
+    let top_pad = th.saturating_sub(lines.len() + 8) / 2;
 
-    let mut status_msg = format!("Grandmaster challenge! {} vs OPPONENT's {}!", p_team[p_idx].name, e_team[e_idx].name);
+    let mut buf = String::with_capacity(8192);
+    buf.push_str("\x1b[?2026h\x1b[H");
+    for _ in 0..top_pad { buf.push_str("\x1b[K\r\n"); }
+    buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("╭{}╮", "─".repeat(inner)).truecolor(accent.0, accent.1, accent.2)));
+    buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, center_str(title, cw).truecolor(accent.0, accent.1, accent.2).bold(), bv));
+    buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(accent.0, accent.1, accent.2)));
+    for l in lines { buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, l, bv)); }
+    buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(inner)).truecolor(accent.0, accent.1, accent.2)));
+    buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, center_str(footer, cw).truecolor(175, 205, 235), bv));
+    buf.push_str(&format!("{}{}\x1b[K\r\n\x1b[J\x1b[?2026l", margin, format!("╰{}╯", "─".repeat(inner)).truecolor(accent.0, accent.1, accent.2)));
+    let mut out = io::stdout();
+    let _ = out.write_all(buf.as_bytes());
+    let _ = out.flush();
+}
+
+fn pick_tower_upgrade(floor: u32, p_team: &mut [Fighter], bag: &mut Bag, upgrades: &mut Vec<String>) -> bool {
     drain_events();
+    let (tw, _) = term_dims();
+    let cw = tw.saturating_sub(4).clamp(36, 98) - 4;
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(pad_right("YOUR SQUAD STATUS (HP CARRIES OVER):", cw).truecolor(255, 215, 70).bold().to_string());
+    for f in p_team.iter() {
+        let hp_p = (f.hp * 100 / f.max_hp.max(1)).clamp(0, 100);
+        let col = if f.hp == 0 { (255, 85, 85) } else if hp_p > 50 { (90, 235, 115) } else { (255, 205, 75) };
+        lines.push(pad_right(&format!("  {} — {}/{} HP ({}%){} {}", f.name, f.hp, f.max_hp, hp_p, f.status.tag(), f.item_summary()), cw).truecolor(col.0, col.1, col.2).to_string());
+    }
+    lines.push(" ".repeat(cw));
+    lines.push(pad_right("CHOOSE 1 ROGUELIKE UPGRADE FOR THE NEXT FLOOR:", cw).truecolor(80, 240, 255).bold().to_string());
+    lines.push(pad_right("[1] FULL HEAL    — 100% HP, cure status, refill PP (+revive 1 ally @50%)", cw).truecolor(90, 235, 115).bold().to_string());
+    lines.push(pad_right("[2] CHOICE SPECS — Equip Choice Specs (+35% Sp.Atk, +15% Atk) on squad", cw).truecolor(255, 120, 215).bold().to_string());
+    lines.push(pad_right("[3] LEFTOVERS    — Equip Leftovers (heal 1/16 Max HP every turn) on squad", cw).truecolor(135, 235, 165).bold().to_string());
+    lines.push(pad_right("[4] +10% SPEED   — Permanently boost Speed by +10% for entire squad", cw).truecolor(255, 220, 80).bold().to_string());
+    lines.push(pad_right("[5] RARE CANDY   — Level Up squad (+12% Max HP, +10% all stats & heal)", cw).truecolor(115, 210, 255).bold().to_string());
+    if !upgrades.is_empty() {
+        lines.push(" ".repeat(cw));
+        lines.push(pad_right(&format!("Active Relics: {}", upgrades.join(", ")), cw).dimmed().to_string());
+    }
+
+    draw_tower_intermission(
+        &format!("★ FLOOR {} CLEARED! — CHOOSE YOUR UPGRADE ★", floor),
+        &lines,
+        "Tap [1-5] instantly to claim upgrade | [Q] Retire run",
+        (90, 235, 115),
+    );
 
     loop {
-        let p_alive = p_team.iter().filter(|f| f.hp > 0).count();
-        let e_alive = e_team.iter().filter(|f| f.hp > 0).count();
-        let counts = (p_alive, p_team.len(), e_alive, e_team.len());
-        let (tw, th) = term_dims();
-        let (_, _, cw, _, is_micro, _, _) = stage_box_metrics(tw, th);
-
-        enum PlayerAction { Move(usize), Switch(usize), Potion, Heal, Ball, Run }
-
-        let action: PlayerAction = if let Some(ch_m) = p_team[p_idx].charging_move {
-            PlayerAction::Move(ch_m)
-        } else if let Some((lock_m, _)) = p_team[p_idx].outrage_lock {
-            PlayerAction::Move(lock_m)
-        } else if p_team[p_idx].must_recharge {
-            PlayerAction::Move(0)
-        } else {
-            let main_menu = if is_micro {
-                vec![pad_right("[1]ATK [2]BAG [3]SW [4]RUN", cw).truecolor(235, 240, 250).to_string()]
-            } else if cw >= 54 {
-                vec![
-                    pad_right(&format!("[1] FIGHT ({} moves)  [2] BAG ({} items)  [I] INSPECT", p_team[p_idx].moves.len(), bag.potions + bag.heals + bag.balls), cw).truecolor(235, 240, 250).to_string(),
-                    pad_right(&format!("[3] PARTY ({}/{})      [L] FULL LOG       [4] RUN", p_alive, p_team.len()), cw).truecolor(195, 205, 220).to_string(),
-                ]
-            } else {
-                vec![
-                    pad_right(&format!("[1]FIGHT [2]BAG({}) [I]INFO", bag.potions + bag.heals + bag.balls), cw).truecolor(235, 240, 250).to_string(),
-                    pad_right(&format!("[3]TEAM({}/{}) [L]LOG [4]RUN", p_alive, p_team.len()), cw).truecolor(195, 205, 220).to_string(),
-                ]
-            };
-
-            let Some(key) = wait_key_animated(&mut p_team[p_idx], &mut e_team[e_idx], counts, &status_msg, "", &recent_log, &main_menu, &bgm, ranked_random, current_streak, weather, anim_start) else { break; };
-
-            let picked = match key {
-                KeyCode::Char('4') | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => Some(PlayerAction::Run),
-                KeyCode::Char('i') | KeyCode::Char('I') => {
-                    let (x4, x2, h, q, imm) = type_matchups(&e_team[e_idx].types);
-                    let mut i_lines = vec![
-                        pad_right(&format!("OPPONENT: {} ({:.1}m) | Types: {}", e_team[e_idx].name, e_team[e_idx].height_m, e_team[e_idx].types.join(" / ")), cw).truecolor(255, 215, 70).bold().to_string(),
-                        pad_right(&format!("Ability: {} | Sash: {} | Berry: {} | Restores: {}", e_team[e_idx].ability, if e_team[e_idx].focus_sash { "Yes" } else { "Used" }, if e_team[e_idx].sitrus_berry { "Yes" } else { "Used" }, opp_restores), cw).truecolor(180, 220, 255).to_string(),
-                    ];
-                    if !x4.is_empty() { i_lines.push(pad_right(&format!("4x Weak: {}", x4.join(", ")), cw).truecolor(255, 80, 80).to_string()); }
-                    if !x2.is_empty() { i_lines.push(pad_right(&format!("2x Weak: {}", x2.join(", ")), cw).truecolor(255, 150, 85).to_string()); }
-                    if !imm.is_empty() { i_lines.push(pad_right(&format!("Immune:  {}", imm.join(", ")), cw).truecolor(110, 235, 255).to_string()); }
-                    let mut res = q; res.extend(h);
-                    if !res.is_empty() { i_lines.push(pad_right(&format!("Resists: {}", res.join(", ")), cw).truecolor(95, 230, 130).to_string()); }
-                    i_lines.push(pad_right("Press any key to return...", cw).dimmed().to_string());
-                    let _ = wait_key_animated(&mut p_team[p_idx], &mut e_team[e_idx], counts, "OPPONENT SCOUTING REPORT", "", &[], &i_lines, &bgm, ranked_random, current_streak, weather, anim_start);
-                    None
-                }
-                KeyCode::Char('l') | KeyCode::Char('L') => {
-                    let take_n = if th >= 32 { 10 } else { 6 };
-                    let mut l_lines: Vec<String> = full_log.iter().rev().take(take_n).rev().map(|s| pad_right(s, cw).truecolor(200, 215, 230).to_string()).collect();
-                    l_lines.push(pad_right("Press any key to return...", cw).dimmed().to_string());
-                    let _ = wait_key_animated(&mut p_team[p_idx], &mut e_team[e_idx], counts, &format!("BATTLE LOG (Last {} events)", full_log.len().min(take_n)), "", &[], &l_lines, &bgm, ranked_random, current_streak, weather, anim_start);
-                    None
-                }
-                KeyCode::Char('1') => {
-                    let (mut page, per_page, mut mv_pick) = (0usize, 4usize, None);
-                    loop {
-                        let (tw_m, th_m) = term_dims();
-                        let (_, _, cw_m, _, micro_m, _, _) = stage_box_metrics(tw_m, th_m);
-                        let show_desc = th_m >= 25 && !micro_m;
-                        let (total_pages, start, end, m_lines) = {
-                            let moves = &p_team[p_idx].moves;
-                            let total_pages = ((moves.len() + per_page - 1) / per_page).max(1);
-                            let start = page * per_page;
-                            let end = (start + per_page).min(moves.len());
-                            let mut lines = Vec::new();
-                            let mults = defensive_multipliers(&e_team[e_idx].types);
-                            for (slot, mv) in moves[start..end].iter().enumerate() {
-                                let cat = if mv.is_status { "Stat" } else if mv.is_physical { "Phys" } else { "Spec" };
-                                let eff_b = if mv.is_status { "" } else {
-                                    let m = mults.iter().find(|(k, _)| k.eq_ignore_ascii_case(&mv.mtype)).map(|(_, &v)| v).unwrap_or(1.0);
-                                    if m >= 3.9 { " [4x]" } else if m >= 1.9 { " [2x]" } else if m == 0.0 { " [0x]" } else if m <= 0.51 { " [.5x]" } else { "" }
-                                };
-                                let stab = if !mv.is_status && p_team[p_idx].types.iter().any(|t| t.eq_ignore_ascii_case(&mv.mtype)) { "*" } else { "" };
-                                let head = if micro_m {
-                                    format!("[{}]{} {}{}", slot + 1, mv.name, mv.power, eff_b)
-                                } else {
-                                    format!("[{}] {}{} ({}/{} {}BP {}/{}PP){}", slot + 1, mv.name, stab, mv.mtype, cat, mv.power, mv.pp, mv.max_pp, eff_b)
-                                };
-                                let mc = type_rgb(&mv.mtype);
-                                lines.push(pad_right(&head, cw_m).truecolor(mc.0, mc.1, mc.2).bold().to_string());
-                                if show_desc { lines.push(pad_right(&format!("    [{}] {}", mv.source, mv.desc), cw_m).dimmed().to_string()); }
+        if event::poll(Duration::from_millis(40)).unwrap_or(false) {
+            if let Ok(Event::Key(k)) = event::read() {
+                if k.kind == KeyEventKind::Press {
+                    if (k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')))
+                        || matches!(k.code, KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc)
+                    { return false; }
+                    match k.code {
+                        KeyCode::Char('1') => {
+                            let mut revived = false;
+                            for f in p_team.iter_mut() {
+                                if f.hp == 0 && !revived { f.hp = (f.max_hp / 2).max(1); revived = true; }
+                                else if f.hp > 0 { f.hp = f.max_hp; }
+                                f.status = Status::None;
+                                for m in f.moves.iter_mut() { m.pp = m.max_pp; }
                             }
-                            lines.push(pad_right(&format!("Pg {}/{} | [1-{}] Use | [N/P] | [B] Back", page + 1, total_pages, end - start), cw_m).yellow().to_string());
-                            (total_pages, start, end, lines)
-                        };
-                        let Some(mk) = wait_key_animated(&mut p_team[p_idx], &mut e_team[e_idx], counts, "Tap [1-4] to attack instantly (* = STAB):", "", &[], &m_lines, &bgm, ranked_random, current_streak, weather, anim_start) else { break; };
-                        match mk {
-                            KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Esc => break,
-                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Right => page = (page + 1) % total_pages,
-                            KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Left => page = (page + total_pages - 1) % total_pages,
-                            KeyCode::Char(c) if ('1'..='4').contains(&c) => {
-                                let n = (c as u8 - b'1') as usize;
-                                if start + n < end && p_team[p_idx].moves[start + n].pp > 0 { mv_pick = Some(PlayerAction::Move(start + n)); break; }
+                            bag.potions = (bag.potions + 1).min(3);
+                            upgrades.push("Full Heal".into());
+                            return true;
+                        }
+                        KeyCode::Char('2') => {
+                            for f in p_team.iter_mut() { f.choice_specs = true; }
+                            upgrades.push("Choice Specs".into());
+                            return true;
+                        }
+                        KeyCode::Char('3') => {
+                            for f in p_team.iter_mut() { f.leftovers = true; }
+                            upgrades.push("Leftovers".into());
+                            return true;
+                        }
+                        KeyCode::Char('4') => {
+                            for f in p_team.iter_mut() { f.spe = (f.spe as f32 * 1.10).round() as i32; }
+                            upgrades.push("+10% Speed".into());
+                            return true;
+                        }
+                        KeyCode::Char('5') => {
+                            for f in p_team.iter_mut() {
+                                let gain = (f.max_hp as f32 * 0.12).round() as i32;
+                                f.max_hp += gain;
+                                if f.hp > 0 { f.hp = (f.hp + gain).min(f.max_hp); }
+                                f.atk = (f.atk as f32 * 1.10).round() as i32;
+                                f.def = (f.def as f32 * 1.10).round() as i32;
+                                f.spa = (f.spa as f32 * 1.10).round() as i32;
+                                f.spd = (f.spd as f32 * 1.10).round() as i32;
+                                f.spe = (f.spe as f32 * 1.10).round() as i32;
                             }
-                            _ => {}
+                            upgrades.push("Rare Candy".into());
+                            return true;
                         }
+                        _ => {}
                     }
-                    mv_pick
                 }
-                KeyCode::Char('2') => {
-                    let b_lines = vec![
-                        pad_right(&format!("[1] Super Potion (x{}) — Restores 90 HP", bag.potions), cw).truecolor(90, 235, 115).to_string(),
-                        pad_right(&format!("[2] Full Heal    (x{}) — Cures status condition", bag.heals), cw).truecolor(110, 235, 255).to_string(),
-                        pad_right(&format!("[3] Ultra Ball   (x{}) — Catch Opponent into PC Box", bag.balls), cw).truecolor(255, 145, 95).to_string(),
-                        pad_right("[B] Back", cw).dimmed().to_string(),
+            }
+        }
+    }
+}
+
+fn load_tower_floor_opponents(floor: u32) -> (Vec<Fighter>, u8, bool) {
+    const BOSSES: &[&str] = &[
+        "mewtwo-mega-x", "mewtwo-mega-y", "rayquaza-mega", "charizard-gmax", "gengar-gmax",
+        "charizard-mega-x", "charizard-mega-y", "garchomp-mega", "metagross-mega", "lucario-mega",
+    ];
+    let is_boss = floor % 7 == 0;
+    let seed = rand_seed().wrapping_add(floor.wrapping_mul(7919));
+    let mut names: Vec<String> = Vec::new();
+    let count = if is_boss { 2 } else if floor <= 2 { 1 } else if floor <= 5 { 2 } else { 3 };
+
+    if is_boss { names.push(BOSSES[(seed as usize) % BOSSES.len()].to_string()); }
+    while names.len() < count {
+        let idx = names.len() as u32 + 1;
+        names.push(((seed.wrapping_add(idx.wrapping_mul(2654435761)) % 1025) + 1).to_string());
+    }
+
+    let stat_mul = if is_boss { 1.28 + ((floor / 7).saturating_sub(1) as f32 * 0.06) }
+        else { 1.04 + (floor.saturating_sub(1) as f32 * 0.04) };
+    let spe_mul = if is_boss { 1.12 } else { 1.0 + (floor.saturating_sub(1) as f32 * 0.02) };
+    let give_sash = is_boss || floor >= 5;
+    let give_berry = is_boss || floor >= 3;
+    let restores = if is_boss { 2 } else if floor >= 4 { 1 } else { 0 };
+
+    let team: Vec<Fighter> = thread::scope(|s| {
+        let hs: Vec<_> = names.into_iter().map(|n| {
+            s.spawn(move || fetch_pokemon(&n, false).map(|d| build_fighter_scaled(d, false, false, stat_mul, spe_mul, give_sash, give_berry)))
+        }).collect();
+        hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    });
+    (team, restores, is_boss)
+}
+
+pub fn run_tower_mode(team_spec: Option<&str>, start_muted: bool, shiny_mode: bool, bgm_override: Option<BgmTrack>) {
+    let p_names = match team_spec {
+        Some(s) => parse_team_arg(s),
+        None => {
+            let s = rand_seed();
+            (0..3u32).map(|i| ((s.wrapping_add((i + 1).wrapping_mul(2654435761)) % 1025) + 1).to_string()).collect()
+        }
+    };
+
+    let pb = ProgressBar::new_spinner();
+    pb.set_style(ProgressStyle::default_spinner().template("{spinner:.yellow} Preparing Battle Tower squad ({msg})...").unwrap());
+    pb.set_message(p_names.join(", "));
+    pb.enable_steady_tick(Duration::from_millis(80));
+
+    let mut p_team: Vec<Fighter> = thread::scope(|s| {
+        let hs: Vec<_> = p_names.into_iter().map(|n| s.spawn(move || fetch_pokemon(&n, false).map(|d| build_fighter(d, true, shiny_mode)))).collect();
+        hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    });
+    pb.finish_and_clear();
+
+    if p_team.is_empty() {
+        eprintln!("  {}", "Could not load squad. Try: pokefact --tower gengar,charizard,lucario".red().bold());
+        return;
+    }
+
+    let _guard = ScreenGuard::enter();
+    let mut bag = Bag { potions: 2, heals: 1, balls: 2 };
+    let mut stats = MatchStats { turns: 1, total_dmg: 0, super_hits: 0, crits: 0, caught: 0 };
+    let mut upgrades: Vec<String> = Vec::new();
+    let mut floor: u32 = 1;
+    let mut muted = start_muted;
+    let anim_start = Instant::now();
+
+    loop {
+        let is_boss = floor % 7 == 0;
+        let (tw, _) = term_dims();
+        let cw = tw.saturating_sub(4).clamp(36, 98) - 4;
+        let load_lines = vec![
+            center_str(&format!("Preparing {}...", if is_boss { "MEGA / GMAX CHAMPION BOSS" } else { "Floor Challengers" }), cw).truecolor(255, 220, 80).bold().to_string(),
+            center_str(&format!("Squad Ready: {}/{} | Relics: {}", p_team.iter().filter(|f| f.hp > 0).count(), p_team.len(), if upgrades.is_empty() { "None".into() } else { upgrades.join(", ") }), cw).dimmed().to_string(),
+        ];
+        draw_tower_intermission(
+            &if floor <= 7 { format!("BATTLE TOWER — ASCENDING TO FLOOR {}/7", floor) } else { format!("ENDLESS GAUNTLET — FLOOR {}", floor) },
+            &load_lines,
+            "Loading opponent team & optimal movesets...",
+            if is_boss { (255, 95, 95) } else { (80, 240, 255) },
+        );
+
+        let (mut e_team, opp_restores, _) = load_tower_floor_opponents(floor);
+        if e_team.is_empty() { break; }
+
+        let track = bgm_override.unwrap_or_else(|| auto_select_track(&e_team[0].types, floor, is_boss, true));
+        let bgm = BgmPlayer::start(track, muted);
+        let hdr = if is_boss { format!("TOWER BOSS FLOOR {} | {}!", floor, e_team[0].name) }
+            else if floor <= 7 { format!("BATTLE TOWER | FLOOR {}/7", floor) }
+            else { format!("ENDLESS GAUNTLET | FLOOR {}", floor) };
+        let defeat_note = format!("TOWER RUN ENDED AT FLOOR {} | Relics: {}", floor, upgrades.len());
+
+        let outcome = run_encounter(
+            &mut p_team, &mut e_team, &mut bag, opp_restores, &bgm,
+            false, floor, &hdr, &mut stats, anim_start, false, Some(&defeat_note),
+        );
+        muted = bgm.is_muted();
+        bgm.stop();
+
+        match outcome {
+            EncounterOutcome::Won => {
+                let (best_fl, clears) = record_tower_progress(floor, is_boss);
+                if is_boss {
+                    play_victory_fanfare(muted);
+                    let c_lines = vec![
+                        center_str(&format!("YOU CONQUERED FLOOR {} CHAMPION BOSS {}!", floor, e_team[0].name), cw).truecolor(255, 215, 70).bold().to_string(),
+                        " ".repeat(cw),
+                        center_str(&format!("Best Tower Floor: {} | Boss Clears: {} | Total Damage: {} HP", best_fl, clears, stats.total_dmg), cw).truecolor(90, 235, 115).to_string(),
+                        center_str(&format!("Relics Collected: {}", if upgrades.is_empty() { "None".into() } else { upgrades.join(", ") }), cw).dimmed().to_string(),
+                        " ".repeat(cw),
+                        center_str("[E] Claim Upgrade & Enter Endless Floor 8+   |   [Q] Claim Trophy & Exit", cw).truecolor(80, 240, 255).bold().to_string(),
                     ];
-                    match wait_key_animated(&mut p_team[p_idx], &mut e_team[e_idx], counts, "Tap [1-3] to use an item:", "", &[], &b_lines, &bgm, ranked_random, current_streak, weather, anim_start) {
-                        Some(KeyCode::Char('1')) if bag.potions > 0 => Some(PlayerAction::Potion),
-                        Some(KeyCode::Char('2')) if bag.heals > 0 => Some(PlayerAction::Heal),
-                        Some(KeyCode::Char('3')) if bag.balls > 0 => Some(PlayerAction::Ball),
-                        _ => None,
-                    }
-                }
-                KeyCode::Char('3') => {
-                    let mut p_lines = Vec::new();
-                    for (i, f) in p_team.iter().enumerate() {
-                        let tag = if i == p_idx { " [ACTIVE]" } else if f.hp == 0 { " [FAINTED]" } else { "" };
-                        p_lines.push(pad_right(&format!("[{}] {} — {}/{} HP{}{}", i + 1, f.name, f.hp, f.max_hp, f.status.tag(), tag), cw));
-                    }
-                    p_lines.push(pad_right("[B] Back", cw).dimmed().to_string());
-                    match wait_key_animated(&mut p_team[p_idx], &mut e_team[e_idx], counts, "Switch to which Pokemon?", "", &[], &p_lines, &bgm, ranked_random, current_streak, weather, anim_start) {
-                        Some(KeyCode::Char(c)) if ('1'..='6').contains(&c) => {
-                            let i = (c as u8 - b'1') as usize;
-                            if i < p_team.len() && i != p_idx && p_team[i].hp > 0 { Some(PlayerAction::Switch(i)) } else { None }
+                    draw_tower_intermission("★ ★ BATTLE TOWER CHAMPION! ★ ★", &c_lines, "Press [E] to continue Endless Gauntlet or [Q] to exit", (255, 215, 70));
+                    drain_events();
+                    let keep_going = loop {
+                        if event::poll(Duration::from_millis(40)).unwrap_or(false) {
+                            if let Ok(Event::Key(k)) = event::read() {
+                                if k.kind == KeyEventKind::Press {
+                                    if matches!(k.code, KeyCode::Char('e') | KeyCode::Char('E') | KeyCode::Enter) { break true; }
+                                    if (k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')))
+                                        || matches!(k.code, KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc)
+                                    { break false; }
+                                }
+                            }
                         }
-                        _ => None,
-                    }
+                    };
+                    if !keep_going { break; }
                 }
-                _ => None,
-            };
-            let Some(a) = picked else { continue; };
-            a
-        };
-
-        if matches!(action, PlayerAction::Run) {
-            if ranked_random && stats.turns > 1 {
-                record_battle_outcome(BattleRecord {
-                    date: Local::now().format("%Y-%m-%d %H:%M").to_string(),
-                    player: p_team[0].name.clone(), opponent: e_team[0].name.clone(),
-                    result: "FLED".into(), turns: stats.turns, dmg: stats.total_dmg,
-                    hp_pct: p_team[p_idx].hp * 100 / p_team[p_idx].max_hp.max(1), ranked: true,
-                });
+                if !pick_tower_upgrade(floor, &mut p_team, &mut bag, &mut upgrades) { break; }
+                floor += 1;
             }
-            draw_stage(&mut p_team[p_idx], &mut e_team[e_idx], counts, &StagePose { msg: "You fled from the arena!", anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked: ranked_random, streak: current_streak, weather, ..Default::default() });
-            thread::sleep(Duration::from_millis(850));
-            break;
+            EncounterOutcome::Lost | EncounterOutcome::Fled => break,
         }
-
-        let opp_decision = choose_champion_action(&e_team, e_idx, &p_team[p_idx], opp_restores, weather);
-        let mut opp_acted = false;
-        let opp_move_idx = match opp_decision {
-            OppDecision::Switch(new_e) => {
-                e_team[e_idx].stages = [0; 5];
-                e_team[e_idx].charging_move = None;
-                e_team[e_idx].outrage_lock = None;
-                e_idx = new_e;
-                if let Some(m) = apply_entry_ability(&e_team[e_idx], &mut p_team[p_idx], &mut weather) { push_logs(&mut recent_log, &mut full_log, m); }
-                let smsg = format!("[OPPONENT] Switched to {}!", e_team[e_idx].name);
-                draw_stage(&mut p_team[p_idx], &mut e_team[e_idx], counts, &StagePose { msg: &smsg, e_hop: 1, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked: ranked_random, streak: current_streak, weather, ..Default::default() });
-                push_logs(&mut recent_log, &mut full_log, smsg);
-                thread::sleep(Duration::from_millis(950));
-                drain_events();
-                opp_acted = true;
-                0
-            }
-            OppDecision::FullRestore => {
-                opp_restores -= 1;
-                e_team[e_idx].hp = (e_team[e_idx].hp + 185).min(e_team[e_idx].max_hp);
-                e_team[e_idx].status = Status::None;
-                let hmsg = format!("[OPPONENT] Used Full Restore on {} (+185 HP & cured)!", e_team[e_idx].name);
-                let fx = vec![center_str("✦ OPPONENT FULL RESTORE! ✦", cw)];
-                draw_stage(&mut p_team[p_idx], &mut e_team[e_idx], counts, &StagePose { fx_lines: &fx, fx_col: (90, 235, 115), msg: &hmsg, e_hop: 1, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked: ranked_random, streak: current_streak, weather, ..Default::default() });
-                push_logs(&mut recent_log, &mut full_log, hmsg);
-                thread::sleep(Duration::from_millis(1100));
-                drain_events();
-                opp_acted = true;
-                0
-            }
-            OppDecision::Move(m) => m,
-        };
-
-        match action {
-            PlayerAction::Switch(new_i) => {
-                p_team[p_idx].stages = [0; 5];
-                p_team[p_idx].charging_move = None;
-                p_team[p_idx].outrage_lock = None;
-                p_idx = new_i;
-                if let Some(m) = apply_entry_ability(&p_team[p_idx], &mut e_team[e_idx], &mut weather) { push_logs(&mut recent_log, &mut full_log, m); }
-                let sw_msg = format!("[YOU] Go, {}!", p_team[p_idx].name);
-                draw_stage(&mut p_team[p_idx], &mut e_team[e_idx], counts, &StagePose { msg: &sw_msg, p_hop: 1, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked: ranked_random, streak: current_streak, weather, ..Default::default() });
-                push_logs(&mut recent_log, &mut full_log, sw_msg);
-                thread::sleep(Duration::from_millis(900));
-                drain_events();
-                if !opp_acted { resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], false, opp_move_idx, counts, weather, &mut stats, &mut recent_log, &mut full_log, &bgm, ranked_random, current_streak, anim_start); }
-            }
-            PlayerAction::Potion => {
-                bag.potions -= 1;
-                p_team[p_idx].hp = (p_team[p_idx].hp + 90).min(p_team[p_idx].max_hp);
-                let fx = vec![center_str("✦ +90 HP RESTORED! ✦", cw)];
-                let msg = format!("[YOU] Used Super Potion on {}!", p_team[p_idx].name);
-                draw_stage(&mut p_team[p_idx], &mut e_team[e_idx], counts, &StagePose { fx_lines: &fx, fx_col: (90, 235, 115), msg: &msg, p_hop: 1, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked: ranked_random, streak: current_streak, weather, ..Default::default() });
-                push_logs(&mut recent_log, &mut full_log, msg);
-                thread::sleep(Duration::from_millis(1050));
-                drain_events();
-                if !opp_acted { resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], false, opp_move_idx, counts, weather, &mut stats, &mut recent_log, &mut full_log, &bgm, ranked_random, current_streak, anim_start); }
-            }
-            PlayerAction::Heal => {
-                bag.heals -= 1;
-                p_team[p_idx].status = Status::None;
-                let fx = vec![center_str("✦ STATUS CURED! ✦", cw)];
-                let msg = format!("[YOU] {}'s status was cured!", p_team[p_idx].name);
-                draw_stage(&mut p_team[p_idx], &mut e_team[e_idx], counts, &StagePose { fx_lines: &fx, fx_col: (110, 235, 255), msg: &msg, p_hop: 1, anim_tick: anim_tick(anim_start), muted: bgm.is_muted(), ranked: ranked_random, streak: current_streak, weather, ..Default::default() });
-                push_logs(&mut recent_log, &mut full_log, msg);
-                thread::sleep(Duration::from_millis(1050));
-                drain_events();
-                if !opp_acted { resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], false, opp_move_idx, counts, weather, &mut stats, &mut recent_log, &mut full_log, &bgm, ranked_random, current_streak, anim_start); }
-            }
-            PlayerAction::Ball => {
-                bag.balls -= 1;
-                let hp_factor = 1.0 - (e_team[e_idx].hp as f32 / e_team[e_idx].max_hp as f32);
-                let st_bonus = if e_team[e_idx].status != Status::None { 0.18 } else { 0.0 };
-                let caught = (rand_seed() % 100) < ((0.10 + hp_factor * 0.58 + st_bonus) * 100.0).clamp(10.0, 88.0) as u32;
-                animate_pokeball(&mut p_team[p_idx], &mut e_team[e_idx], counts, caught, &bgm, ranked_random, current_streak, weather, anim_start);
-                if caught {
-                    stats.caught += 1;
-                    save_to_box_quiet(&e_team[e_idx].data);
-                    e_team[e_idx].hp = 0;
-                    push_logs(&mut recent_log, &mut full_log, format!("[YOU] Caught {}!", e_team[e_idx].name));
-                } else {
-                    push_logs(&mut recent_log, &mut full_log, format!("[YOU] {} broke free!", e_team[e_idx].name));
-                    if !opp_acted { resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], false, opp_move_idx, counts, weather, &mut stats, &mut recent_log, &mut full_log, &bgm, ranked_random, current_streak, anim_start); }
-                }
-            }
-            PlayerAction::Move(p_mv) => {
-                if opp_acted {
-                    resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], true, p_mv, counts, weather, &mut stats, &mut recent_log, &mut full_log, &bgm, ranked_random, current_streak, anim_start);
-                } else {
-                    let (p_prio, e_prio) = (p_team[p_idx].moves[p_mv].priority, e_team[e_idx].moves[opp_move_idx].priority);
-                    let p_first = if p_prio != e_prio { p_prio > e_prio } else { effective_speed(&p_team[p_idx]) >= effective_speed(&e_team[e_idx]) };
-                    if p_first {
-                        resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], true, p_mv, counts, weather, &mut stats, &mut recent_log, &mut full_log, &bgm, ranked_random, current_streak, anim_start);
-                        if e_team[e_idx].hp > 0 && p_team[p_idx].hp > 0 { resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], false, opp_move_idx, counts, weather, &mut stats, &mut recent_log, &mut full_log, &bgm, ranked_random, current_streak, anim_start); }
-                    } else {
-                        resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], false, opp_move_idx, counts, weather, &mut stats, &mut recent_log, &mut full_log, &bgm, ranked_random, current_streak, anim_start);
-                        if p_team[p_idx].hp > 0 && e_team[e_idx].hp > 0 { resolve_turn_action(&mut p_team[p_idx], &mut e_team[e_idx], true, p_mv, counts, weather, &mut stats, &mut recent_log, &mut full_log, &bgm, ranked_random, current_streak, anim_start); }
-                    }
-                }
-            }
-            PlayerAction::Run => unreachable!(),
-        }
-
-        for is_p in [true, false] {
-            let f = if is_p { &mut p_team[p_idx] } else { &mut e_team[e_idx] };
-            if f.hp == 0 { continue; }
-            if matches!(weather, Weather::Sand(_)) && !f.types.iter().any(|t| matches!(t.to_lowercase().as_str(), "rock" | "ground" | "steel")) {
-                f.hp = (f.hp - (f.max_hp / 16).max(1)).max(0);
-            }
-            match f.status {
-                Status::Burn => f.hp = (f.hp - (f.max_hp / 16).max(1)).max(0),
-                Status::Poison(n) => { f.hp = (f.hp - (f.max_hp * (n as i32) / 16).max(1)).max(0); f.status = Status::Poison(n.saturating_add(1).min(6)); }
-                _ => {}
-            }
-        }
-        weather = match weather {
-            Weather::Sun(n) if n > 1 => Weather::Sun(n - 1),
-            Weather::Rain(n) if n > 1 => Weather::Rain(n - 1),
-            Weather::Sand(n) if n > 1 => Weather::Sand(n - 1),
-            _ => Weather::None,
-        };
-
-        let mut opp_switched = false;
-        if e_team[e_idx].hp == 0 {
-            animate_ko(&mut p_team[p_idx], &mut e_team[e_idx], counts, true, &bgm, ranked_random, current_streak, weather, anim_start);
-            if let Some(next_e) = e_team.iter().position(|f| f.hp > 0) {
-                e_idx = next_e;
-                if let Some(m) = apply_entry_ability(&e_team[e_idx], &mut p_team[p_idx], &mut weather) { push_logs(&mut recent_log, &mut full_log, m); }
-                status_msg = format!("OPPONENT sent out {}!", e_team[e_idx].name);
-                opp_switched = true;
-            } else {
-                let hp_pct = (p_team[p_idx].hp * 100 / p_team[p_idx].max_hp.max(1)).clamp(0, 100);
-                let (new_s, best_s) = record_battle_outcome(BattleRecord {
-                    date: Local::now().format("%Y-%m-%d %H:%M").to_string(),
-                    player: p_team[0].name.clone(), opponent: e_team[0].name.clone(),
-                    result: if stats.caught > 0 { "CAUGHT".into() } else { "WIN".into() },
-                    turns: stats.turns, dmg: stats.total_dmg, hp_pct, ranked: ranked_random,
-                });
-                animate_victory(&mut p_team[p_idx], &mut e_team[e_idx], (p_alive, counts.1, 0, counts.3), true, &stats, &bgm, ranked_random, new_s, best_s, weather, anim_start);
-                break;
-            }
-        }
-
-        if p_team[p_idx].hp == 0 {
-            animate_ko(&mut p_team[p_idx], &mut e_team[e_idx], counts, false, &bgm, ranked_random, current_streak, weather, anim_start);
-            if let Some(next_p) = p_team.iter().position(|f| f.hp > 0) {
-                p_idx = next_p;
-                if let Some(m) = apply_entry_ability(&p_team[p_idx], &mut e_team[e_idx], &mut weather) { push_logs(&mut recent_log, &mut full_log, m); }
-                status_msg = format!("You sent out {}!", p_team[p_idx].name);
-            } else {
-                let (new_s, best_s) = record_battle_outcome(BattleRecord {
-                    date: Local::now().format("%Y-%m-%d %H:%M").to_string(),
-                    player: p_team[0].name.clone(), opponent: e_team[0].name.clone(),
-                    result: "LOSS".into(), turns: stats.turns, dmg: stats.total_dmg, hp_pct: 0, ranked: ranked_random,
-                });
-                animate_victory(&mut p_team[p_idx], &mut e_team[e_idx], (0, counts.1, e_alive, counts.3), false, &stats, &bgm, ranked_random, new_s, best_s, weather, anim_start);
-                break;
-            }
-        } else if !opp_switched {
-            status_msg = format!("Turn {} — What will {} do?", stats.turns + 1, p_team[p_idx].name);
-        }
-
-        stats.turns += 1;
     }
 }
