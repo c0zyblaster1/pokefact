@@ -1036,20 +1036,19 @@ fn render_dynamic_sprite(bytes: &[u8], max_w: u32, max_px_h: u32, max_upscale: f
         .min(max_upscale);
     let tw = ((cw as f32 * scale).round() as u32).clamp(4, max_w.max(4));
     let raw_h = ((ch as f32 * scale).round() as u32).clamp(4, max_px_h.max(4));
-    let th = if cw > 128 { ((raw_h + 1) / 2) * 2 } else { raw_h };
+    let th = ((raw_h + 1) / 2) * 2;
     let resized = graphics::resize_hq(&img, tw, th);
     graphics::render_image_halfblock(&resized, false)
 }
 
-fn build_sprite_grid_lines(sprites: &[(String, usize, Vec<String>)], theme: Theme, tw: usize, box_total: usize) -> Vec<String> {
+fn build_sprite_grid_lines(sprites: &[(String, usize, Vec<String>)], theme: Theme, tw: usize, box_total: usize, cols: usize, gap: usize) -> Vec<String> {
     let mut out = Vec::new();
     if sprites.is_empty() { return out; }
-    let max_sprite_w = sprites.iter().map(|(l, w, _)| (*w).max(l.chars().count())).max().unwrap_or(32);
-    let gap: usize = if tw >= 120 { 6 } else { 4 };
-    let cols: usize = ((box_total + gap) / (max_sprite_w + gap)).clamp(1, sprites.len().min(4));
-    let cell_w = ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols).max(max_sprite_w);
+    let eff_cols = cols.clamp(1, sprites.len());
+    let max_sprite_w = sprites.iter().map(|(l, w, _)| (*w).max(l.chars().count())).max().unwrap_or(28);
+    let cell_w = ((box_total.saturating_sub(gap * eff_cols.saturating_sub(1))) / eff_cols).max(max_sprite_w);
 
-    if cols == 1 {
+    if eff_cols == 1 {
         for (i, (label, sw, lines)) in sprites.iter().enumerate() {
             let c = if i % 2 == 0 { theme.primary } else { theme.secondary };
             out.push(center_str(label, tw).truecolor(c.0, c.1, c.2).bold().to_string());
@@ -1061,7 +1060,7 @@ fn build_sprite_grid_lines(sprites: &[(String, usize, Vec<String>)], theme: Them
         return out;
     }
 
-    for chunk in sprites.chunks(cols) {
+    for chunk in sprites.chunks(eff_cols) {
         let row_w = chunk.len() * cell_w + chunk.len().saturating_sub(1) * gap;
         let margin = " ".repeat(tw.saturating_sub(row_w) / 2);
         let mut lbl_row = margin.clone();
@@ -1238,16 +1237,13 @@ pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play
     }
 
     let mut jobs: Vec<(String, String)> = Vec::new();
-    let norm_u = if hd_mode {
-        data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("")
-    } else {
-        data["normal_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork"].as_str()).unwrap_or("")
-    };
-    let shiny_u = if hd_mode {
-        data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| data["shiny_sprite"].as_str()).unwrap_or("")
-    } else {
-        data["shiny_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork_shiny"].as_str()).unwrap_or("")
-    };
+    let norm_u = data["hd_artwork"].as_str().filter(|s| !s.is_empty())
+        .or_else(|| data["normal_sprite"].as_str())
+        .unwrap_or("");
+    let shiny_u = data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty())
+        .or_else(|| data["shiny_sprite"].as_str())
+        .unwrap_or("");
+
     if is_wild_shiny {
         let u = if !shiny_u.is_empty() { shiny_u } else { norm_u };
         if !u.is_empty() { jobs.push(("SHINY".to_string(), u.to_string())); }
@@ -1259,12 +1255,15 @@ pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play
         for item in gal {
             let lbl = item["label"].as_str().unwrap_or("FORM");
             let u = if is_wild_shiny {
-                if hd_mode { item["hd_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| item["pixel_shiny"].as_str()).unwrap_or("") }
-                else { item["pixel_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| item["hd_shiny"].as_str()).unwrap_or("") }
-            } else if hd_mode {
-                item["hd"].as_str().filter(|s| !s.is_empty()).or_else(|| item["pixel"].as_str()).unwrap_or("")
+                item["hd_shiny"].as_str().filter(|s| !s.is_empty())
+                    .or_else(|| item["pixel_shiny"].as_str().filter(|s| !s.is_empty()))
+                    .or_else(|| item["hd"].as_str().filter(|s| !s.is_empty()))
+                    .or_else(|| item["pixel"].as_str())
+                    .unwrap_or("")
             } else {
-                item["pixel"].as_str().filter(|s| !s.is_empty()).or_else(|| item["hd"].as_str()).unwrap_or("")
+                item["hd"].as_str().filter(|s| !s.is_empty())
+                    .or_else(|| item["pixel"].as_str())
+                    .unwrap_or("")
             };
             if !u.is_empty() {
                 let tag = if is_wild_shiny { format!("{} SHINY", lbl) } else { lbl.to_string() };
@@ -1274,16 +1273,16 @@ pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play
     }
 
     let n = jobs.len().max(1);
-    let cols: usize = if tw < 66 || n == 1 { 1 }
+    let cols: usize = if tw < 64 || n == 1 { 1 }
         else if n == 2 { 2 }
-        else if n == 3 { if tw >= 100 { 3 } else { 2 } }
-        else if tw >= 140 { 4 } else if tw >= 96 { 3 } else { 2 };
+        else if n == 3 { if tw >= 104 { 3 } else { 2 } }
+        else if tw >= 156 { 4 } else if tw >= 104 { 3 } else { 2 };
     let gap: usize = if tw >= 120 { 6 } else { 4 };
     let max_tile_w: u32 = ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols)
-        .clamp(24, if cols == 1 { 88 } else if cols == 2 { 78 } else if cols == 3 { 58 } else { 48 }) as u32;
-    let max_rows: usize = if th >= 48 { 28 } else if th >= 36 { 24 } else if th >= 26 { 19 } else { 14 };
+        .clamp(24, if cols == 1 { 96 } else if cols == 2 { 86 } else if cols == 3 { 64 } else { 52 }) as u32;
+    let max_rows: usize = if th >= 52 { 34 } else if th >= 42 { 29 } else if th >= 32 { 24 } else if th >= 24 { 19 } else { 14 };
     let max_px_h: u32 = (max_rows * 2) as u32;
-    let max_upscale: f32 = if tw >= 150 && th >= 36 { 2.5 } else if tw >= 100 && th >= 26 { 1.85 } else { 1.2 };
+    let max_upscale: f32 = if tw >= 140 && th >= 34 { 2.5 } else if tw >= 96 && th >= 24 { 1.85 } else { 1.25 };
 
     let mut sprites: Vec<(String, usize, Vec<String>)> = Vec::new();
     for chunk in jobs.chunks(8) {
@@ -1304,7 +1303,7 @@ pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play
     page.push(String::new());
     page.push(banner);
     page.push(String::new());
-    page.extend(build_sprite_grid_lines(&sprites, theme, tw, box_total));
+    page.extend(build_sprite_grid_lines(&sprites, theme, tw, box_total, cols, gap));
     page.extend(card_lines);
     page.extend(details_lines);
 
