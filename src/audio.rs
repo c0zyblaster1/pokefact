@@ -38,6 +38,7 @@ impl BgmTrack {
         }
     }
 
+    #[allow(dead_code)]
     pub fn id(self) -> &'static str {
         match self {
             BgmTrack::Wild => "wild",
