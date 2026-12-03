@@ -26,6 +26,16 @@ fn current_term_dims() -> (usize, usize) {
         .unwrap_or((80, 24))
 }
 
+fn detect_gfx_protocol() -> Option<(bool, bool)> {
+    let term = env::var("TERM").unwrap_or_default().to_lowercase();
+    let term_prog = env::var("TERM_PROGRAM").unwrap_or_default().to_lowercase();
+    let is_kitty = env::var("KITTY_WINDOW_ID").is_ok() || env::var("WEZTERM_EXECUTABLE").is_ok()
+        || term.contains("kitty") || term_prog.contains("wezterm") || term_prog.contains("ghostty");
+    let is_sixel = env::var("WT_SESSION").is_ok() || term.contains("sixel") || term.contains("foot")
+        || term_prog.contains("iterm") || term_prog.contains("mintty");
+    if is_kitty || is_sixel { Some((is_kitty, is_sixel)) } else { None }
+}
+
 fn crop_transparent(img: &DynamicImage) -> DynamicImage {
     let (w, h) = img.dimensions();
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0, 0);
@@ -462,9 +472,7 @@ fn encode_sixel_adaptive(img: &RgbaImage) -> String {
 
     let mut initial: Vec<(u8, u8, u8, u32)> = Vec::new();
     for &(rs, gs, bs, c) in &sums {
-        if c > 0 {
-            initial.push(((rs / c as u64) as u8, (gs / c as u64) as u8, (bs / c as u64) as u8, c));
-        }
+        if c > 0 { initial.push(((rs / c as u64) as u8, (gs / c as u64) as u8, (bs / c as u64) as u8, c)); }
     }
     if initial.is_empty() { return String::new(); }
 
@@ -588,14 +596,36 @@ fn encode_sixel_adaptive(img: &RgbaImage) -> String {
     out
 }
 
-pub fn render_hd_artwork(data: &Value, shiny_only: bool) -> bool {
-    let term = env::var("TERM").unwrap_or_default().to_lowercase();
-    let term_prog = env::var("TERM_PROGRAM").unwrap_or_default().to_lowercase();
-    let is_kitty = env::var("KITTY_WINDOW_ID").is_ok() || env::var("WEZTERM_EXECUTABLE").is_ok()
-        || term.contains("kitty") || term_prog.contains("wezterm") || term_prog.contains("ghostty");
-    let is_sixel = env::var("WT_SESSION").is_ok() || term.contains("sixel") || term.contains("foot")
-        || term_prog.contains("iterm") || term_prog.contains("mintty");
-    if !is_kitty && !is_sixel { return false; }
+fn emit_gfx_image(comp: &RgbaImage, is_kitty: bool, is_sixel: bool, tw: usize) {
+    let (w, h) = comp.dimensions();
+    let row_cols = ((w + 9) / 10).max(1) as usize;
+    let row_rows = ((h + 19) / 20).max(1) as usize;
+    let left_pad = " ".repeat(tw.saturating_sub(row_cols) / 2);
+
+    if is_kitty {
+        let mut png_buf = Vec::new();
+        if DynamicImage::ImageRgba8(comp.clone()).write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png).is_ok() {
+            let b64 = STANDARD.encode(&png_buf);
+            let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
+            for (i, ch) in chunks.iter().enumerate() {
+                let more = usize::from(i + 1 < chunks.len());
+                let s = std::str::from_utf8(ch).unwrap_or("");
+                if i == 0 { print!("{}\x1b_Ga=T,f=100,c={},r={},m={};{}\x1b\\", left_pad, row_cols, row_rows, more, s); }
+                else { print!("\x1b_Gm={};{}\x1b\\", more, s); }
+            }
+            println!("\n");
+        }
+    } else if is_sixel {
+        let six = encode_sixel_adaptive(comp);
+        if !six.is_empty() {
+            print!("{}{}\n\n", left_pad, six);
+            let _ = io::stdout().flush();
+        }
+    }
+}
+
+pub fn render_hd_artwork(data: &Value, shiny_only: bool, target_cols: usize) -> bool {
+    let Some((is_kitty, is_sixel)) = detect_gfx_protocol() else { return false; };
 
     let types: Vec<String> = data["types"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
     let theme = if shiny_only { Theme { primary: (255, 215, 70), secondary: (255, 120, 220) } } else { theme_for_types(&types) };
@@ -636,8 +666,7 @@ pub fn render_hd_artwork(data: &Value, shiny_only: bool) -> bool {
     for chunk in jobs.chunks(8) {
         let batch: Vec<(String, DynamicImage)> = thread::scope(|s| {
             let hs: Vec<_> = chunk.iter().map(|(l, u)| {
-                let l = l.clone();
-                let u = u.clone();
+                let (l, u) = (l.clone(), u.clone());
                 s.spawn(move || {
                     let b = fetch_bytes(&u)?;
                     let img = image::load_from_memory(&b).ok()?;
@@ -650,11 +679,22 @@ pub fn render_hd_artwork(data: &Value, shiny_only: bool) -> bool {
     }
     if loaded.is_empty() { return false; }
 
-    let (tw, _) = current_term_dims();
-    let per_row = if tw >= 150 { 4 } else if tw >= 105 { 3 } else if tw >= 68 { 2 } else { 1 };
-    let unit_px: u32 = if loaded.len() <= 2 && tw >= 100 { 300 } else if per_row == 4 { 260 } else if per_row == 3 { 250 } else { 240 };
-    let gap: u32 = 28;
-    let header_h: u32 = 34;
+    let (tw, th) = current_term_dims();
+    let usable_cols = target_cols.min(tw.saturating_sub(2)).max(40);
+    let target_px_w = (usable_cols as u32) * 10;
+    let per_row = if loaded.len() <= 2 { loaded.len() }
+        else if usable_cols >= 120 { 4 }
+        else if usable_cols >= 84 { 3 }
+        else if usable_cols >= 56 { 2 }
+        else { 1 };
+
+    let gap: u32 = if usable_cols >= 120 { 36 } else { 24 };
+    let max_h: u32 = (((th as u32) * 20 * 50) / 100).clamp(300, 480);
+    let cols_u = per_row as u32;
+    let max_w_per_tile = (target_px_w.saturating_sub(gap * cols_u.saturating_sub(1))) / cols_u.max(1);
+    let unit_px = max_w_per_tile.min(max_h).clamp(220, 480);
+    let lbl_scale: u32 = if unit_px >= 320 { 3 } else { 2 };
+    let header_h: u32 = if lbl_scale == 3 { 42 } else { 30 };
 
     for (row_idx, chunk) in loaded.chunks(per_row).enumerate() {
         let cols = chunk.len() as u32;
@@ -665,12 +705,11 @@ pub fn render_hd_artwork(data: &Value, shiny_only: bool) -> bool {
         for (ci, (label, img)) in chunk.iter().enumerate() {
             let cell_x = ci as u32 * (unit_px + gap);
             let col = if (row_idx * per_row + ci) % 2 == 0 { theme.primary } else { theme.secondary };
-            let scale = 2u32;
-            let max_chars = (unit_px / (6 * scale)) as usize;
+            let max_chars = (unit_px / (6 * lbl_scale)).max(1) as usize;
             let short_lbl: String = label.chars().take(max_chars).collect();
-            let txt_w = short_lbl.chars().count() as u32 * 6 * scale;
+            let txt_w = short_lbl.chars().count() as u32 * 6 * lbl_scale;
             let tx = cell_x + unit_px.saturating_sub(txt_w) / 2;
-            draw_text(&mut comp, &short_lbl, tx, 8, scale, col);
+            draw_text(&mut comp, &short_lbl, tx, 8, lbl_scale, col);
 
             let (iw, ih) = img.dimensions();
             let filter = if iw <= 112 && ih <= 112 { FilterType::Nearest } else { FilterType::Lanczos3 };
@@ -683,28 +722,84 @@ pub fn render_hd_artwork(data: &Value, shiny_only: bool) -> bool {
                 }
             }
         }
-
-        if is_kitty {
-            let mut png_buf = Vec::new();
-            if DynamicImage::ImageRgba8(comp).write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png).is_ok() {
-                let b64 = STANDARD.encode(&png_buf);
-                let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
-                for (i, ch) in chunks.iter().enumerate() {
-                    let more = usize::from(i + 1 < chunks.len());
-                    let s = std::str::from_utf8(ch).unwrap_or("");
-                    if i == 0 { print!("  \x1b_Ga=T,f=100,m={};{}\x1b\\", more, s); }
-                    else { print!("\x1b_Gm={};{}\x1b\\", more, s); }
-                }
-                println!("\n");
-            }
-        } else if is_sixel {
-            let six = encode_sixel_adaptive(&comp);
-            if !six.is_empty() {
-                print!("  {}\n\n", six);
-                let _ = io::stdout().flush();
-            }
-        }
+        emit_gfx_image(&comp, is_kitty, is_sixel, tw);
     }
+    true
+}
+
+pub fn render_vs_hd_artwork(
+    d1: &Value, l1: &str, c1: Rgb, h1: f32,
+    d2: &Value, l2: &str, c2: Rgb, h2: f32,
+    shiny: bool, target_cols: usize,
+) -> bool {
+    let Some((is_kitty, is_sixel)) = detect_gfx_protocol() else { return false; };
+    let pick_url = |d: &Value| -> String {
+        if shiny {
+            d["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty())
+                .or_else(|| d["shiny_sprite"].as_str().filter(|s| !s.is_empty()))
+                .or_else(|| d["hd_artwork"].as_str().filter(|s| !s.is_empty()))
+                .or_else(|| d["normal_sprite"].as_str())
+                .unwrap_or("").to_string()
+        } else {
+            d["hd_artwork"].as_str().filter(|s| !s.is_empty())
+                .or_else(|| d["normal_sprite"].as_str())
+                .unwrap_or("").to_string()
+        }
+    };
+    let (u1, u2) = (pick_url(d1), pick_url(d2));
+    let (i1, i2) = thread::scope(|s| {
+        let j1 = s.spawn(|| fetch_bytes(&u1).and_then(|b| image::load_from_memory(&b).ok()).map(|im| crop_transparent(&im)));
+        let j2 = s.spawn(|| fetch_bytes(&u2).and_then(|b| image::load_from_memory(&b).ok()).map(|im| crop_transparent(&im)));
+        (j1.join().ok().flatten(), j2.join().ok().flatten())
+    });
+    let (Some(img1), Some(img2)) = (i1, i2) else { return false; };
+
+    let (tw, th) = current_term_dims();
+    let max_canvas_w = ((target_cols.min(tw.saturating_sub(2)) as u32) * 10).clamp(480, 1680);
+    let vs_gap: u32 = if max_canvas_w >= 1100 { 220 } else { 140 };
+    let slot_w = (max_canvas_w.saturating_sub(vs_gap) / 2).clamp(180, 560);
+    let max_h = (((th as u32) * 20 * 48) / 100).clamp(280, 480);
+    let unit = slot_w.min(max_h);
+
+    let (v1, v2) = (h1.clamp(0.15, 8.0).powf(0.38), h2.clamp(0.15, 8.0).powf(0.38));
+    let ref_v = v1.max(v2).max(0.95);
+    let u1_h = ((unit as f32 * (v1 / ref_v).clamp(0.48, 1.0)).round() as u32).max(140);
+    let u2_h = ((unit as f32 * (v2 / ref_v).clamp(0.48, 1.0)).round() as u32).max(140);
+
+    let f1 = if img1.width() <= 112 && img1.height() <= 112 { FilterType::Nearest } else { FilterType::Lanczos3 };
+    let f2 = if img2.width() <= 112 && img2.height() <= 112 { FilterType::Nearest } else { FilterType::Lanczos3 };
+    let r1 = img1.resize(slot_w, u1_h, f1).to_rgba8();
+    let r2 = img2.resize(slot_w, u2_h, f2).to_rgba8();
+
+    let lbl_scale: u32 = if slot_w >= 340 { 3 } else { 2 };
+    let header_h: u32 = if lbl_scale == 3 { 42 } else { 30 };
+    let art_h = r1.height().max(r2.height());
+    let canvas_w = slot_w * 2 + vs_gap;
+    let canvas_h = header_h + art_h;
+    let mut comp = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba([0, 0, 0, 0]));
+
+    let draw_centered = |img: &mut RgbaImage, txt: &str, x0: u32, w: u32, y: u32, sc: u32, col: Rgb| {
+        let max_ch = (w / (6 * sc)).max(1) as usize;
+        let cut: String = txt.chars().take(max_ch).collect();
+        let tw_px = cut.chars().count() as u32 * 6 * sc;
+        draw_text(img, &cut, x0 + w.saturating_sub(tw_px) / 2, y, sc, col);
+    };
+    draw_centered(&mut comp, l1, 0, slot_w, 8, lbl_scale, c1);
+    draw_centered(&mut comp, l2, slot_w + vs_gap, slot_w, 8, lbl_scale, c2);
+
+    let (ox1, oy1) = ((slot_w - r1.width()) / 2, header_h + art_h - r1.height());
+    for (px, py, p) in r1.enumerate_pixels() { if p[3] > 25 { comp.put_pixel(ox1 + px, oy1 + py, *p); } }
+    let (ox2, oy2) = (slot_w + vs_gap + (slot_w - r2.width()) / 2, header_h + art_h - r2.height());
+    for (px, py, p) in r2.enumerate_pixels() { if p[3] > 25 { comp.put_pixel(ox2 + px, oy2 + py, *p); } }
+
+    let vs_sc: u32 = if vs_gap >= 190 { 9 } else { 6 };
+    let vs_w_px = 12 * vs_sc;
+    let vs_h_px = 7 * vs_sc;
+    let vs_x = slot_w + vs_gap.saturating_sub(vs_w_px) / 2;
+    let vs_y = header_h + art_h.saturating_sub(vs_h_px) / 2;
+    draw_text(&mut comp, "VS", vs_x, vs_y, vs_sc, (255, 215, 70));
+
+    emit_gfx_image(&comp, is_kitty, is_sixel, tw);
     true
 }
 
@@ -725,6 +820,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '#' => [0x0A,0x1F,0x0A,0x0A,0x1F,0x0A,0x00], ':' => [0x00,0x04,0x04,0x00,0x04,0x04,0x00], '/' => [0x01,0x02,0x02,0x04,0x08,0x08,0x10],
         '-' => [0x00,0x00,0x00,0x1F,0x00,0x00,0x00], '.' => [0x00,0x00,0x00,0x00,0x00,0x0C,0x0C], ',' => [0x00,0x00,0x00,0x00,0x04,0x04,0x08],
         '(' => [0x02,0x04,0x08,0x08,0x08,0x04,0x02], ')' => [0x08,0x04,0x02,0x02,0x02,0x04,0x08], '%' => [0x18,0x19,0x02,0x04,0x08,0x13,0x03],
+        '[' => [0x0E,0x08,0x08,0x08,0x08,0x08,0x0E], ']' => [0x0E,0x02,0x02,0x02,0x02,0x02,0x0E],
         '!' => [0x04,0x04,0x04,0x04,0x04,0x00,0x04], '?' => [0x0E,0x11,0x01,0x06,0x04,0x00,0x04], '|' => [0x04,0x04,0x04,0x04,0x04,0x04,0x04],
         _   => [0x00; 7],
     }
