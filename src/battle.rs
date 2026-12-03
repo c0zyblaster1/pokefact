@@ -155,6 +155,7 @@ struct ScreenGuard { used_stty: bool }
 
 impl ScreenGuard {
     fn enter() -> Self {
+        #[allow(unused_mut)]
         let mut used_stty = false;
         if enable_raw_mode().is_err() {
             #[cfg(unix)]
