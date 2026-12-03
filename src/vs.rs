@@ -77,6 +77,7 @@ struct VsScreenGuard { used_stty: bool }
 
 impl VsScreenGuard {
     fn enter() -> Self {
+        #[allow(unused_mut)]
         let mut used_stty = false;
         if enable_raw_mode().is_err() {
             #[cfg(unix)]
