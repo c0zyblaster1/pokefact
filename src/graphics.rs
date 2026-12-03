@@ -405,6 +405,7 @@ pub fn print_sprite_grid(sprites: &[(String, usize, Vec<String>)], theme: Theme)
     }
 }
 
+#[allow(dead_code)]
 pub fn print_vs_sprites(
     l1: &str, w1: usize, lines1: &[String], c1: Rgb,
     l2: &str, w2: usize, lines2: &[String], c2: Rgb,
