@@ -1045,8 +1045,8 @@ fn build_sprite_grid_lines(sprites: &[(String, usize, Vec<String>)], theme: Them
     let mut out = Vec::new();
     if sprites.is_empty() { return out; }
     let max_sprite_w = sprites.iter().map(|(l, w, _)| (*w).max(l.chars().count())).max().unwrap_or(32);
-    let gap = if tw >= 120 { 6 } else { 4 };
-    let cols = ((box_total + gap) / (max_sprite_w + gap)).clamp(1, sprites.len().min(4));
+    let gap: usize = if tw >= 120 { 6 } else { 4 };
+    let cols: usize = ((box_total + gap) / (max_sprite_w + gap)).clamp(1, sprites.len().min(4));
     let cell_w = ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols).max(max_sprite_w);
 
     if cols == 1 {
@@ -1274,16 +1274,16 @@ pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play
     }
 
     let n = jobs.len().max(1);
-    let cols = if tw < 66 || n == 1 { 1 }
+    let cols: usize = if tw < 66 || n == 1 { 1 }
         else if n == 2 { 2 }
         else if n == 3 { if tw >= 100 { 3 } else { 2 } }
         else if tw >= 140 { 4 } else if tw >= 96 { 3 } else { 2 };
-    let gap = if tw >= 120 { 6 } else { 4 };
-    let max_tile_w = ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols)
+    let gap: usize = if tw >= 120 { 6 } else { 4 };
+    let max_tile_w: u32 = ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols)
         .clamp(24, if cols == 1 { 88 } else if cols == 2 { 78 } else if cols == 3 { 58 } else { 48 }) as u32;
-    let max_rows = if th >= 48 { 28 } else if th >= 36 { 24 } else if th >= 26 { 19 } else { 14 };
-    let max_px_h = (max_rows * 2) as u32;
-    let max_upscale = if tw >= 150 && th >= 36 { 2.5f32 } else if tw >= 100 && th >= 26 { 1.85 } else { 1.2 };
+    let max_rows: usize = if th >= 48 { 28 } else if th >= 36 { 24 } else if th >= 26 { 19 } else { 14 };
+    let max_px_h: u32 = (max_rows * 2) as u32;
+    let max_upscale: f32 = if tw >= 150 && th >= 36 { 2.5 } else if tw >= 100 && th >= 26 { 1.85 } else { 1.2 };
 
     let mut sprites: Vec<(String, usize, Vec<String>)> = Vec::new();
     for chunk in jobs.chunks(8) {
@@ -1326,39 +1326,39 @@ impl Capitalize for str {
     }
 }
 
-fn is_bgm_track_alias(s: &str) -> bool {
-    matches!(
-        s.trim().to_lowercase().as_str(),
-        "wild" | "route" | "encounter" | "gym" | "leader" | "battle"
-            | "champion" | "champ" | "boss" | "elite"
-            | "lavender" | "ghost" | "spooky" | "tower"
-    )
-}
-
 fn print_help() {
-    println!("\n  {}", "POKEFACT — TERMINAL POKEDEX, SHOWCASE & BATTLE ENGINE".bright_cyan().bold());
+    println!("\n  {}", "POKEFACT — TERMINAL POKEDEX & BATTLE ENGINE".bright_cyan().bold());
     println!("  {}\n", "Supports ALL forms: mewtwo-mega-x, charizard-gmax, raichu-alola, zoroark-hisui, kyogre-primal".dimmed());
     println!("  {}", "1. POKEDEX LOOKUPS, SHOWCASE & FORM ANIMATIONS".yellow().bold());
     println!("    pokefact                            Random Pokemon (1/25 Shiny chance)");
     println!("    pokefact <name/form> | -p <form>    Lookup any Pokemon or Mega/Gmax/Regional form");
     println!("    pokefact -i <id>                    Lookup by National Dex # (1-1025)");
-    println!("    pokefact --showcase [form]          Big-screen wallpaper mode (pulsing borders + scrolling lore)");
-    println!("    Flags: -hd/--hd (Sixel/Kitty HD)  -a (cry)  --animate  --infi  --shiny  --all  --raw  --export  -r");
-    println!("    {}", "Ex: pokefact mewtwo  |  pokefact mewtwo -hd  |  pokefact --showcase gengar-mega -hd -a".dimmed());
+    println!("    pokefact --showcase [form]          Wallpaper & Lore desk showcase (-hd, --shiny, -a)");
+    println!("    Flags: -hd/--hd (HD Sixel/Kitty art)  -a (cry)  --animate (10s)  --infi (loop)  --shiny  --all  --raw  --export  -r");
+    println!("    {}", "Ex: pokefact mewtwo  |  pokefact mewtwo -hd  |  pokefact --showcase mewtwo-mega-y -hd".dimmed());
     println!("\n  {}", "2. BATTLE TOWER, VS ANALYZER & PLAYABLE RPG BATTLES".yellow().bold());
-    println!("    pokefact --tower [p1,p2,p3]         7-Floor Roguelike Battle Tower + Endless Gauntlet + Upgrades");
-    println!("    pokefact --battle <p1> [p2]         Grandmaster Ranked/Custom 1v1-6v6 (120+ col Live Telemetry)");
-    println!("    pokefact <p1> --vs <p2>             Epic AI vs AI duel to the death (-hd for HD art)");
-    println!("    pokefact <p1> --vs <p2> --animate   Live battle + scrollable log + 120+ col Telemetry until Q");
-    println!("    pokefact --dispstreak | --history   Show Ranked streak, Battle Tower records & battle log");
-    println!("    {}", "Ex: pokefact --tower gengar,charizard,lucario  |  pokefact mewtwo-mega-x --vs charizard-gmax --animate".dimmed());
-    println!("\n  {}", "3. POKE-RADIO JUKEBOX, COMPETITIVE TOOLS & PC BOX".yellow().bold());
-    println!("    pokefact --bgm [wild|gym|champion|lavender]  8-Bit Chiptune Jukebox (or override battle BGM)");
-    println!("    pokefact --calc <p1> \"<move>\" <p2>           Lv.50 & Lv.100 damage & OHKO calculator");
-    println!("    pokefact --type <t1> [t2]                    Dual-type weakness & immunity chart");
-    println!("    pokefact --quiz [-a] | --daily [-a] [-hd]    Silhouette quiz / Global Pokemon of the Day");
-    println!("    pokefact <name> --catch | --box              Catch into and view your PC Box");
-    println!("    pokefact --fetch [name] | --banner [name]    System info fetch / shell startup banner\n");
+    println!("    pokefact --tower [p1,p2,p3]         7-floor roguelike gauntlet + Endless Floor 8+");
+    println!("    pokefact <p1> --vs <p2>             Epic AI vs AI duel to the death (-hd, --animate)");
+    println!("    pokefact <p1> --vs <p2> --animate   Live battle + scrollable log + 120+ col telemetry");
+    println!("    pokefact --battle <p1> [p2]         Ranked or Custom Grandmaster battle (--bgm, --nomusic, --shiny)");
+    println!("    pokefact --dispstreak | --history   Show Ranked/Tower records & random battle log");
+    println!("    {}", "Ex: pokefact --tower gengar,charizard-mega-x,lucario  |  pokefact --battle gengar --bgm lavender".dimmed());
+    println!("\n  {}", "3. POKE-RADIO JUKEBOX, TOOLS & PC BOX".yellow().bold());
+    println!("    pokefact --bgm [wild|gym|champion|lavender]  8-bit chiptune radio jukebox (or battle override)");
+    println!("    pokefact --calc <p1> \"<move>\" <p2>          Lv.50 & Lv.100 damage & OHKO calculator");
+    println!("    pokefact --type <t1> [t2]                   Dual-type weakness & immunity chart");
+    println!("    pokefact --quiz [-a] | --daily [-a] [-hd]   Silhouette quiz / Pokemon of the Day");
+    println!("    pokefact <name> --catch | --box             Catch into and view your PC Box");
+    println!("    pokefact --fetch [name] | --banner          System info fetch / shell startup banner\n");
+}
+
+fn is_bgm_track_word(s: &str) -> bool {
+    matches!(
+        s.trim().to_lowercase().as_str(),
+        "wild" | "route" | "encounter" | "gym" | "leader" | "battle"
+        | "champion" | "champ" | "boss" | "elite"
+        | "lavender" | "ghost" | "spooky" | "tower"
+    )
 }
 
 fn main() {
@@ -1371,36 +1371,8 @@ fn main() {
         let _ = colored::control::set_virtual_terminal(true);
     }
 
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if raw_args.iter().any(|a| a == "--help" || a == "-h") { print_help(); return; }
-
-    let mut bgm_flag_present = false;
-    let mut bgm_val: Option<String> = None;
-    let mut args: Vec<String> = Vec::with_capacity(raw_args.len());
-    let mut r_idx = 0usize;
-    while r_idx < raw_args.len() {
-        let cur = &raw_args[r_idx];
-        if cur == "--bgm" || cur == "--radio" || cur == "--jukebox" {
-            bgm_flag_present = true;
-            if let Some(next) = raw_args.get(r_idx + 1) {
-                if !next.starts_with('-') && (is_bgm_track_alias(next) || raw_args.len() == 2) {
-                    bgm_val = Some(next.clone());
-                    r_idx += 2;
-                    continue;
-                }
-            }
-            r_idx += 1;
-            continue;
-        } else if let Some(val) = cur.strip_prefix("--bgm=") {
-            bgm_flag_present = true;
-            if !val.is_empty() { bgm_val = Some(val.to_string()); }
-            r_idx += 1;
-            continue;
-        }
-        args.push(cur.clone());
-        r_idx += 1;
-    }
-    let bgm_override = bgm_val.as_deref().map(audio::BgmTrack::parse);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") { print_help(); return; }
 
     let play_audio = args.iter().any(|a| a == "-a" || a == "--audio");
     let force_refresh = args.iter().any(|a| a == "--refresh" || a == "-r");
@@ -1408,12 +1380,31 @@ fn main() {
     let show_all = args.iter().any(|a| a == "--all");
     let shiny_mode = args.iter().any(|a| a == "--shiny" || a == "-s");
     let hd_mode = args.iter().any(|a| a == "-hd" || a == "--hd");
+    let muted = args.iter().any(|a| a == "--nomusic" || a == "--mute");
     let do_infi = args.iter().any(|a| a == "--infi");
     let do_animate = do_infi || args.iter().any(|a| a == "--animate");
-    let muted = args.iter().any(|a| a == "--nomusic" || a == "--mute");
     if args.iter().any(|a| a == "--raw" || a == "--nopager") {
         USE_PAGER.store(false, Ordering::Relaxed);
     }
+
+    let mut bgm_present = false;
+    let mut bgm_val: Option<String> = None;
+    let mut bgm_consumed_idx: Option<usize> = None;
+    for (idx, a) in args.iter().enumerate() {
+        if a == "--bgm" || a == "--radio" || a == "--jukebox" {
+            bgm_present = true;
+            if let Some(next) = args.get(idx + 1) {
+                if !next.starts_with('-') && is_bgm_track_word(next) {
+                    bgm_val = Some(next.clone());
+                    bgm_consumed_idx = Some(idx + 1);
+                }
+            }
+        } else if let Some(val) = a.strip_prefix("--bgm=") {
+            bgm_present = true;
+            if !val.is_empty() { bgm_val = Some(val.to_string()); }
+        }
+    }
+    let bgm_override = bgm_val.as_deref().map(audio::BgmTrack::parse);
 
     let (mut do_export, mut export_dest) = (false, None);
     for a in &args {
@@ -1428,28 +1419,33 @@ fn main() {
     if args.iter().any(|a| a == "--history" || a == "--battlelog") { battle::show_history(); return; }
 
     if let Some(pos) = args.iter().position(|a| a == "--tower" || a == "--gauntlet") {
-        let rest: Vec<&str> = args[pos + 1..].iter()
-            .filter(|s| *s == "--box" || !s.starts_with('-'))
-            .map(|s| s.as_str()).collect();
+        let rest: Vec<&str> = args.iter().enumerate()
+            .skip(pos + 1)
+            .filter(|(idx, s)| Some(*idx) != bgm_consumed_idx && (*s == "--box" || !s.starts_with('-')))
+            .map(|(_, s)| s.as_str())
+            .collect();
         let team_spec = if rest.is_empty() { None } else { Some(rest.join(",")) };
         battle::run_tower_mode(team_spec.as_deref(), muted, shiny_mode, bgm_override);
         return;
     }
 
-    if let Some(pos) = args.iter().position(|a| a == "--battle" || a == "--fight") {
-        let rest: Vec<&str> = args[pos + 1..].iter()
-            .filter(|s| *s == "--box" || !s.starts_with('-'))
-            .map(|s| s.as_str()).collect();
-        battle::run_fight_mode(rest.first().copied(), rest.get(1).copied(), muted, shiny_mode, bgm_override);
+    if args.iter().any(|a| a == "--showcase" || a == "--wallpaper") {
+        let words: Vec<&str> = args.iter().enumerate()
+            .filter(|(idx, s)| Some(*idx) != bgm_consumed_idx && !s.starts_with('-'))
+            .map(|(_, s)| s.as_str())
+            .collect();
+        let query = if words.is_empty() { None } else { Some(words.join("-")) };
+        showcase::run_showcase_mode(query.as_deref(), shiny_mode, hd_mode, play_audio, bgm_override);
         return;
     }
 
-    if let Some(pos) = args.iter().position(|a| a == "--showcase" || a == "--wallpaper") {
-        let mut q_parts: Vec<&str> = Vec::new();
-        for s in &args[..pos] { if !s.starts_with('-') { q_parts.push(s.as_str()); } }
-        for s in &args[pos + 1..] { if !s.starts_with('-') { q_parts.push(s.as_str()); } }
-        let q = if q_parts.is_empty() { None } else { Some(q_parts.join("-")) };
-        showcase::run_showcase_mode(q.as_deref(), shiny_mode, hd_mode, play_audio, bgm_override);
+    if let Some(pos) = args.iter().position(|a| a == "--battle" || a == "--fight") {
+        let rest: Vec<&str> = args.iter().enumerate()
+            .skip(pos + 1)
+            .filter(|(idx, s)| Some(*idx) != bgm_consumed_idx && (*s == "--box" || !s.starts_with('-')))
+            .map(|(_, s)| s.as_str())
+            .collect();
+        battle::run_fight_mode(rest.first().copied(), rest.get(1).copied(), muted, shiny_mode, bgm_override);
         return;
     }
 
@@ -1475,8 +1471,12 @@ fn main() {
         return;
     }
     if let Some(pos) = args.iter().position(|a| a == "--vs") {
-        let left: Vec<&str> = args[..pos].iter().filter(|a| !a.starts_with('-')).map(|s| s.as_str()).collect();
-        let right: Vec<&str> = args[pos + 1..].iter().filter(|a| !a.starts_with('-')).map(|s| s.as_str()).collect();
+        let left: Vec<&str> = args[..pos].iter().enumerate()
+            .filter(|(idx, a)| Some(*idx) != bgm_consumed_idx && !a.starts_with('-'))
+            .map(|(_, s)| s.as_str()).collect();
+        let right: Vec<&str> = args[pos + 1..].iter().enumerate()
+            .filter(|(off, a)| Some(pos + 1 + *off) != bgm_consumed_idx && !a.starts_with('-'))
+            .map(|(_, s)| s.as_str()).collect();
         let (p1, p2) = if !left.is_empty() && !right.is_empty() {
             (left.join("-"), right.join("-"))
         } else if right.len() >= 2 {
@@ -1489,13 +1489,14 @@ fn main() {
         return;
     }
 
-    if bgm_flag_present && args.iter().all(|a| a.starts_with('-')) {
+    if bgm_present {
         audio::run_jukebox_mode(bgm_val.as_deref());
         return;
     }
 
     let (mut words, mut id_only, mut i) = (Vec::new(), None, 0);
     while i < args.len() {
+        if Some(i) == bgm_consumed_idx { i += 1; continue; }
         match args[i].as_str() {
             "-i" | "--id" => {
                 if let Some(v) = args.get(i + 1) {
