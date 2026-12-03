@@ -10,10 +10,14 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value;
 
 use crate::battle::{build_optimal_movepool, BattleMove};
-use crate::graphics::{fetch_animated_form_frames, render_image_halfblock, render_vs_hd_artwork, resize_hq, vs_emblem};
+use crate::graphics::{
+    decode_gif_hq, fetch_animated_form_frames, render_image_halfblock, render_vs_hd_artwork,
+    resize_hq, vs_emblem,
+};
 use crate::{
-    center_str, defensive_multipliers, detect_archetype, fetch_pokemon, get_stat, hp_bar, pad_left,
-    pad_right, rand_seed, run_top_pager, spawn_play_cry, term_dims, type_rgb, wrap_text, Rgb,
+    center_str, defensive_multipliers, detect_archetype, fetch_bytes, fetch_pokemon, get_stat,
+    hp_bar, pad_left, pad_right, rand_seed, run_top_pager, spawn_play_cry, term_dims, type_rgb,
+    wrap_text, Rgb,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -546,6 +550,25 @@ fn fmt_hud_name(name: &str, height_m: f32, st: VsStatus, max_w: usize) -> String
     }
 }
 
+fn fetch_static_vs_frame(data: &Value, shiny: bool) -> Vec<(DynamicImage, u64)> {
+    let url = if shiny {
+        data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty())
+            .or_else(|| data["shiny_sprite"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| data["hd_artwork"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| data["normal_sprite"].as_str())
+            .unwrap_or("")
+    } else {
+        data["hd_artwork"].as_str().filter(|s| !s.is_empty())
+            .or_else(|| data["normal_sprite"].as_str())
+            .unwrap_or("")
+    };
+    if let Some(bytes) = fetch_bytes(url) {
+        let frames = decode_gif_hq(&bytes, 1);
+        if !frames.is_empty() { return frames; }
+    }
+    fetch_animated_form_frames(data, false, shiny, 1)
+}
+
 fn bake_proportional_frames(
     raw1: &[(DynamicImage, u64)], h1: f32,
     raw2: &[(DynamicImage, u64)], h2: f32,
@@ -567,13 +590,17 @@ fn bake_proportional_frames(
         let r = uw / total;
         ((w1_want * r).floor().max(6.0) as u32, (w2_want * r).floor().max(6.0) as u32)
     };
-    let (mh1, mh2) = (((max_px_h * f1).round() as u32).clamp(4, max_rows as u32 * 2), ((max_px_h * f2).round() as u32).clamp(4, max_rows as u32 * 2));
+    let mh_cap = (max_rows as u32) * 2;
+    let mh1 = ((((max_px_h * f1).round() as u32 + 1) / 2) * 2).clamp(4, mh_cap);
+    let mh2 = ((((max_px_h * f2).round() as u32 + 1) / 2) * 2).clamp(4, mh_cap);
 
     let bake = |raw: &[(DynamicImage, u64)], mw: u32, mh: u32| -> Vec<(usize, Vec<String>)> {
         if raw.is_empty() { return vec![(6, vec!["[Art]".into()])]; }
         let (rw, rh) = raw[0].0.dimensions();
         let sc = (mw as f32 / rw.max(1) as f32).min(mh as f32 / rh.max(1) as f32).min(max_upscale);
-        let (fw, fh) = (((rw as f32 * sc).round() as u32).clamp(4, mw), ((rh as f32 * sc).round() as u32).clamp(4, mh));
+        let fw = ((rw as f32 * sc).round() as u32).clamp(4, mw);
+        let raw_fh = ((rh as f32 * sc).round() as u32).clamp(4, mh);
+        let fh = (((raw_fh + 1) / 2) * 2).clamp(4, mh);
         raw.iter().map(|(im, _)| render_image_halfblock(&resize_hq(im, fw, fh), false)).collect()
     };
     (bake(raw1, mw1, mh1), bake(raw2, mw2, mh2))
@@ -769,15 +796,15 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         let is_big = cw >= 108 && th >= 32;
         let margin = if is_micro { String::new() } else { " ".repeat(if tw > total_w + 1 { (tw - total_w) / 2 } else { 0 }) };
 
-        let log_view_rows = if is_micro { 2 } else if is_big { 9 } else if th >= 34 { 7 } else if th >= 26 { 5 } else { 3 };
-        let hud_overhead = if is_big { 13 } else if is_wide { 12 } else { 11 };
-        let max_sp_rows = if is_big { th.saturating_sub(hud_overhead + log_view_rows).clamp(8, 26) }
+        let log_view_rows: usize = if is_micro { 2 } else if is_big { 9 } else if th >= 34 { 7 } else if th >= 26 { 5 } else { 3 };
+        let hud_overhead: usize = if is_big { 13 } else if is_wide { 12 } else { 11 };
+        let max_sp_rows: usize = if is_big { th.saturating_sub(hud_overhead + log_view_rows).clamp(8, 26) }
             else if is_wide { th.saturating_sub(hud_overhead + log_view_rows).clamp(6, 19) }
             else if is_micro { th.saturating_sub(9 + log_view_rows).clamp(3, 6) }
             else { th.saturating_sub(11 + log_view_rows).clamp(4, 13) };
 
-        let vs_reserve = if is_big { 19 } else if is_wide { 15 } else if is_micro { 4 } else { 12 };
-        let max_upscale = if is_big { 2.5f32 } else if is_wide { 1.85 } else { 1.15 };
+        let vs_reserve: usize = if is_big { 19 } else if is_wide { 15 } else if is_micro { 4 } else { 12 };
+        let max_upscale: f32 = if is_big { 2.5 } else if is_wide { 1.85 } else { 1.15 };
 
         if cache_dims != (tw, th) {
             cache_dims = (tw, th);
@@ -1084,8 +1111,9 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
         .map(|l| format!("{}{}", margin, center_str(&l, inner_w + 2).truecolor(gold.0, gold.1, gold.2).bold()))
         .collect();
 
-    let s1: Vec<(String, i32)> = d1["stats"].as_array().unwrap().iter().map(|s| (s[0].as_str().unwrap().into(), s[1].as_i64().unwrap() as i32)).collect();
-    let s2: Vec<(String, i32)> = d2["stats"].as_array().unwrap().iter().map(|s| (s[0].as_str().unwrap().into(), s[1].as_i64().unwrap() as i32)).collect();
+    let empty = Vec::new();
+    let s1: Vec<(String, i32)> = d1["stats"].as_array().unwrap_or(&empty).iter().filter_map(|s| Some((s[0].as_str()?.into(), s[1].as_i64()? as i32))).collect();
+    let s2: Vec<(String, i32)> = d2["stats"].as_array().unwrap_or(&empty).iter().filter_map(|s| Some((s[0].as_str()?.into(), s[1].as_i64()? as i32))).collect();
 
     let mut box_lines: Vec<String> = Vec::new();
     box_lines.push(format!("{}{}", margin, format!("╭{}╮", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2)));
@@ -1147,13 +1175,13 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
     }
 
     let (raw1, raw2) = thread::scope(|s| {
-        let h1 = s.spawn(|| fetch_animated_form_frames(&d1, false, shiny, 1));
-        let h2 = s.spawn(|| fetch_animated_form_frames(&d2, false, shiny, 1));
+        let h1 = s.spawn(|| fetch_static_vs_frame(&d1, shiny));
+        let h2 = s.spawn(|| fetch_static_vs_frame(&d2, shiny));
         (h1.join().unwrap_or_default(), h2.join().unwrap_or_default())
     });
-    let usable_w = if tw >= 120 { (inner_w + 2).saturating_sub(24) } else if tw >= 76 { tw.saturating_sub(22) } else { tw.saturating_sub(6) };
-    let max_sp_h = if th >= 42 { 26 } else if th >= 32 { 21 } else { 15 };
-    let max_up = if tw >= 140 && th >= 34 { 2.4f32 } else if tw >= 100 { 1.8 } else { 1.25 };
+    let usable_w = if tw >= 120 { (inner_w + 2).saturating_sub(24) } else if tw >= 76 { tw.saturating_sub(20) } else { tw.saturating_sub(6) };
+    let max_sp_h: usize = if th >= 50 { 32 } else if th >= 38 { 26 } else if th >= 28 { 21 } else { 15 };
+    let max_up: f32 = if tw >= 140 && th >= 34 { 2.5 } else if tw >= 100 { 1.85 } else { 1.25 };
     let (b1, b2) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, usable_w, max_sp_h, max_up);
     let (sp1, sp2) = (&b1[0], &b2[0]);
 
