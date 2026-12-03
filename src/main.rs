@@ -5,10 +5,20 @@ mod vs;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::io::Read;
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
+
 use colored::*;
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use image::GenericImageView;
 use indicatif::{ProgressBar, ProgressStyle};
 use regex::Regex;
 #[cfg(not(target_os = "android"))]
@@ -19,6 +29,8 @@ pub type Rgb = (u8, u8, u8);
 
 #[derive(Clone, Copy)]
 pub struct Theme { pub primary: Rgb, pub secondary: Rgb }
+
+static USE_PAGER: AtomicBool = AtomicBool::new(true);
 
 pub fn type_rgb(t: &str) -> Rgb {
     match t.to_lowercase().as_str() {
@@ -38,12 +50,18 @@ pub fn theme_for_types(types: &[String]) -> Theme {
     Theme { primary: p, secondary: s }
 }
 
-pub fn term_width() -> usize {
+pub fn term_dims() -> (usize, usize) {
     crossterm::terminal::size()
-        .map(|(w, _)| (w as usize).max(36))
-        .or_else(|_| terminal_size::terminal_size().map(|(terminal_size::Width(w), _)| (w as usize).max(36)).ok_or(()))
-        .unwrap_or(112)
+        .map(|(w, h)| ((w as usize).max(36), (h as usize).max(14)))
+        .or_else(|_| {
+            terminal_size::terminal_size()
+                .map(|(terminal_size::Width(w), terminal_size::Height(h))| ((w as usize).max(36), (h as usize).max(14)))
+                .ok_or(())
+        })
+        .unwrap_or((112, 32))
 }
+
+pub fn term_width() -> usize { term_dims().0 }
 
 pub fn pad_right(s: &str, width: usize) -> String {
     let len = s.chars().count();
@@ -73,6 +91,186 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     if !current.is_empty() { lines.push(current); }
     if lines.is_empty() { lines.push(String::new()); }
     lines
+}
+
+struct PagerGuard { used_stty: bool, alt_screen: bool }
+
+impl PagerGuard {
+    fn enter(alt_screen: bool) -> Self {
+        #[allow(unused_mut)]
+        let mut used_stty = false;
+        if enable_raw_mode().is_err() {
+            #[cfg(unix)]
+            {
+                use std::process::{Command, Stdio};
+                used_stty = Command::new("stty")
+                    .args(["-icanon", "-echo", "min", "1", "time", "0"])
+                    .stdin(Stdio::inherit()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .status().map(|s| s.success()).unwrap_or(false);
+            }
+        }
+        let mut out = io::stdout();
+        if alt_screen {
+            let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J");
+            let _ = execute!(out, EnableMouseCapture);
+        } else {
+            let _ = write!(out, "\x1b[?25l");
+        }
+        let _ = out.flush();
+        Self { used_stty, alt_screen }
+    }
+}
+
+impl Drop for PagerGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        if self.used_stty {
+            #[cfg(unix)]
+            {
+                use std::process::{Command, Stdio};
+                let _ = Command::new("stty").arg("sane").stdin(Stdio::inherit()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+        }
+        let mut out = io::stdout();
+        if self.alt_screen {
+            let _ = execute!(out, DisableMouseCapture);
+            let _ = write!(out, "\x1b[?25h\x1b[?1049l");
+        } else {
+            let _ = write!(out, "\x1b[?25h");
+        }
+        let _ = out.flush();
+    }
+}
+
+pub fn run_top_pager(lines: &[String], title: &str, accent: Rgb) {
+    let (_, init_th) = term_dims();
+    if !USE_PAGER.load(Ordering::Relaxed) || !io::stdout().is_terminal() || lines.len() + 2 <= init_th {
+        for l in lines { println!("{}", l); }
+        return;
+    }
+
+    let mut dump_on_exit = false;
+    {
+        let _guard = PagerGuard::enter(true);
+        let mut out = io::stdout();
+        let mut scroll: usize = 0;
+        let mut need_draw = true;
+
+        loop {
+            let (tw, th) = term_dims();
+            let view_h = th.saturating_sub(1).max(1);
+            let max_scroll = lines.len().saturating_sub(view_h);
+            if scroll > max_scroll { scroll = max_scroll; }
+
+            if need_draw {
+                let mut buf = String::with_capacity(16384);
+                buf.push_str("\x1b[?2026h\x1b[H");
+                for row in 0..view_h {
+                    if let Some(line) = lines.get(scroll + row) {
+                        buf.push_str(line);
+                    }
+                    buf.push_str("\x1b[0m\x1b[K\r\n");
+                }
+                let end_line = (scroll + view_h).min(lines.len());
+                let status = if tw >= 92 {
+                    format!(
+                        " {} | Lines {}-{} / {} | [↑/↓/Scroll] Move  [PgUp/PgDn/Space] Page  [Home/End]  [D] Dump  [Q] Quit ",
+                        title, scroll + 1, end_line, lines.len()
+                    )
+                } else if tw >= 52 {
+                    format!(" {}-{} / {} | [W/S] Scroll [SPC] Page [D] Dump [Q] Quit ", scroll + 1, end_line, lines.len())
+                } else {
+                    format!(" {}-{}/{} [W/S][D][Q] ", scroll + 1, end_line, lines.len())
+                };
+                let bar = pad_right(&status, tw)
+                    .truecolor(14, 18, 26)
+                    .on_truecolor(accent.0, accent.1, accent.2)
+                    .bold()
+                    .to_string();
+                buf.push_str(&bar);
+                buf.push_str("\x1b[0m\x1b[K\x1b[?2026l");
+                let _ = out.write_all(buf.as_bytes());
+                let _ = out.flush();
+                need_draw = false;
+            }
+
+            if event::poll(Duration::from_millis(50)).unwrap_or(false) {
+                if let Ok(ev) = event::read() {
+                    match ev {
+                        Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                            if (k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')))
+                                || matches!(k.code, KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc)
+                            { break; }
+                            match k.code {
+                                KeyCode::Char('d') | KeyCode::Char('D') => { dump_on_exit = true; break; }
+                                KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char('j') | KeyCode::Char('J') => {
+                                    scroll = (scroll + 1).min(max_scroll); need_draw = true;
+                                }
+                                KeyCode::Up | KeyCode::Char('w') | KeyCode::Char('W') | KeyCode::Char('k') | KeyCode::Char('K') => {
+                                    scroll = scroll.saturating_sub(1); need_draw = true;
+                                }
+                                KeyCode::PageDown | KeyCode::Char(' ') => {
+                                    scroll = (scroll + view_h.saturating_sub(2).max(1)).min(max_scroll); need_draw = true;
+                                }
+                                KeyCode::PageUp | KeyCode::Char('b') | KeyCode::Char('B') => {
+                                    scroll = scroll.saturating_sub(view_h.saturating_sub(2).max(1)); need_draw = true;
+                                }
+                                KeyCode::Home | KeyCode::Char('g') => { scroll = 0; need_draw = true; }
+                                KeyCode::End | KeyCode::Char('G') => { scroll = max_scroll; need_draw = true; }
+                                _ => {}
+                            }
+                        }
+                        Event::Mouse(m) => match m.kind {
+                            MouseEventKind::ScrollDown => { scroll = (scroll + 3).min(max_scroll); need_draw = true; }
+                            MouseEventKind::ScrollUp => { scroll = scroll.saturating_sub(3); need_draw = true; }
+                            _ => {}
+                        },
+                        Event::Resize(_, _) => { need_draw = true; }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if dump_on_exit {
+        for l in lines { println!("{}", l); }
+    }
+}
+
+fn wait_hd_prompt(margin: &str, accent: Rgb) -> bool {
+    if !USE_PAGER.load(Ordering::Relaxed) || !io::stdout().is_terminal() { return true; }
+    let mut out = io::stdout();
+    let prompt = format!(
+        "{}{}",
+        margin,
+        "Press [SPACE/ENTER] to browse Attacks & Lore, or [Q] to stay here... "
+            .truecolor(accent.0, accent.1, accent.2)
+            .bold()
+    );
+    let _ = write!(out, "{}", prompt);
+    let _ = out.flush();
+
+    let open_more = {
+        let _guard = PagerGuard::enter(false);
+        loop {
+            if event::poll(Duration::from_millis(50)).unwrap_or(false) {
+                if let Ok(Event::Key(k)) = event::read() {
+                    if k.kind == KeyEventKind::Press {
+                        if (k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')))
+                            || matches!(k.code, KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc)
+                        { break false; }
+                        if matches!(k.code, KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('S')) {
+                            break true;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let _ = write!(out, "\r\x1b[K");
+    let _ = out.flush();
+    open_more
 }
 
 pub fn normalize_form_query(raw: &str) -> String {
@@ -806,28 +1004,96 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
     Some(compiled)
 }
 
-fn print_box_line(margin: &str, content: &str, theme: Theme) {
+fn push_box_line(out: &mut Vec<String>, margin: &str, content: &str, theme: Theme) {
     let b = "│".truecolor(theme.primary.0, theme.primary.1, theme.primary.2);
-    println!("{}{} {} {}", margin, b, content, b);
+    out.push(format!("{}{} {} {}", margin, b, content, b));
 }
 
-fn print_wrapped_box_row(margin: &str, label: &str, value: &str, l_rgb: Rgb, v_rgb: Rgb, content_w: usize, theme: Theme) {
+fn push_wrapped_box_row(out: &mut Vec<String>, margin: &str, label: &str, value: &str, l_rgb: Rgb, v_rgb: Rgb, content_w: usize, theme: Theme) {
     let val_w = content_w.saturating_sub(11);
     for (idx, line) in wrap_text(value, val_w).iter().enumerate() {
         let l = pad_right(if idx == 0 { label } else { "" }, 11).truecolor(l_rgb.0, l_rgb.1, l_rgb.2).bold();
         let v = pad_right(line, val_w).truecolor(v_rgb.0, v_rgb.1, v_rgb.2);
-        print_box_line(margin, &format!("{}{}", l, v), theme);
+        push_box_line(out, margin, &format!("{}{}", l, v), theme);
     }
 }
 
-fn print_move_block(margin: &str, title: &str, moves: &[String], box_w: usize, accent: Rgb) {
+fn push_move_block(out: &mut Vec<String>, margin: &str, title: &str, moves: &[String], box_w: usize, accent: Rgb) {
     if moves.is_empty() { return; }
-    println!("\n{}{}", margin, format!("{} ({})", title, moves.len()).truecolor(accent.0, accent.1, accent.2).bold());
-    for line in wrap_text(&moves.join(", "), box_w) { println!("{}{}", margin, line.truecolor(215, 220, 230)); }
+    out.push(String::new());
+    out.push(format!("{}{}", margin, format!("{} ({})", title, moves.len()).truecolor(accent.0, accent.1, accent.2).bold()));
+    for line in wrap_text(&moves.join(", "), box_w) { out.push(format!("{}{}", margin, line.truecolor(215, 220, 230))); }
+}
+
+fn render_dynamic_sprite(bytes: &[u8], max_w: u32, max_px_h: u32, max_upscale: f32) -> (usize, Vec<String>) {
+    let frames = graphics::decode_gif_hq(bytes, 1);
+    let Some((img, _)) = frames.into_iter().next() else {
+        return (14, vec!["[Sprite Error]".to_string()]);
+    };
+    let (cw, ch) = img.dimensions();
+    let scale = (max_w.max(4) as f32 / cw.max(1) as f32)
+        .min(max_px_h.max(4) as f32 / ch.max(1) as f32)
+        .min(max_upscale);
+    let tw = ((cw as f32 * scale).round() as u32).clamp(4, max_w.max(4));
+    let raw_h = ((ch as f32 * scale).round() as u32).clamp(4, max_px_h.max(4));
+    let th = if cw > 128 { ((raw_h + 1) / 2) * 2 } else { raw_h };
+    let resized = graphics::resize_hq(&img, tw, th);
+    graphics::render_image_halfblock(&resized, false)
+}
+
+fn build_sprite_grid_lines(sprites: &[(String, usize, Vec<String>)], theme: Theme, tw: usize, box_total: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if sprites.is_empty() { return out; }
+    let max_sprite_w = sprites.iter().map(|(l, w, _)| (*w).max(l.chars().count())).max().unwrap_or(32);
+    let gap = if tw >= 120 { 6 } else { 4 };
+    let cols = ((box_total + gap) / (max_sprite_w + gap)).clamp(1, sprites.len().min(4));
+    let cell_w = ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols).max(max_sprite_w);
+
+    if cols == 1 {
+        for (i, (label, sw, lines)) in sprites.iter().enumerate() {
+            let c = if i % 2 == 0 { theme.primary } else { theme.secondary };
+            out.push(center_str(label, tw).truecolor(c.0, c.1, c.2).bold().to_string());
+            out.push(String::new());
+            let left_p = " ".repeat(tw.saturating_sub(*sw) / 2);
+            for line in lines { out.push(format!("{}{}", left_p, line)); }
+            out.push(String::new());
+        }
+        return out;
+    }
+
+    for chunk in sprites.chunks(cols) {
+        let row_w = chunk.len() * cell_w + chunk.len().saturating_sub(1) * gap;
+        let margin = " ".repeat(tw.saturating_sub(row_w) / 2);
+        let mut lbl_row = margin.clone();
+        for (i, (label, _, _)) in chunk.iter().enumerate() {
+            let c = if i % 2 == 0 { theme.primary } else { theme.secondary };
+            lbl_row.push_str(&center_str(label, cell_w).truecolor(c.0, c.1, c.2).bold().to_string());
+            if i + 1 < chunk.len() { lbl_row.push_str(&" ".repeat(gap)); }
+        }
+        out.push(lbl_row);
+        out.push(String::new());
+
+        let max_h = chunk.iter().map(|(_, _, lines)| lines.len()).max().unwrap_or(0);
+        for row_i in 0..max_h {
+            let mut row = margin.clone();
+            for (ci, (_, sw, lines)) in chunk.iter().enumerate() {
+                let top_pad = max_h - lines.len();
+                if row_i < top_pad {
+                    row.push_str(&" ".repeat(cell_w));
+                } else {
+                    let lp = (cell_w.saturating_sub(*sw)) / 2;
+                    row.push_str(&format!("{}{}{}", " ".repeat(lp), lines[row_i - top_pad], " ".repeat(cell_w.saturating_sub(*sw + lp))));
+                }
+                if ci + 1 < chunk.len() { row.push_str(&" ".repeat(gap)); }
+            }
+            out.push(row);
+        }
+        out.push(String::new());
+    }
+    out
 }
 
 pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play_audio: bool, hd_mode: bool) {
-    let _ = hd_mode;
     let name = data["name"].as_str().unwrap_or("UNKNOWN");
     let raw_slug = data["raw_slug"].as_str().unwrap_or(name);
     let id = data["id"].as_i64().unwrap_or(0);
@@ -836,81 +1102,29 @@ pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play
     let abilities: Vec<String> = data["abilities"].as_array().unwrap_or(&vec![]).iter().filter_map(|a| a.as_str().map(String::from)).collect();
     let stats: Vec<(String, i32)> = data["stats"].as_array().unwrap_or(&vec![]).iter().filter_map(|s| Some((s[0].as_str()?.to_string(), s[1].as_i64()? as i32))).collect();
     let theme = if is_wild_shiny { Theme { primary: (255, 215, 70), secondary: (255, 120, 220) } } else { theme_for_types(&types) };
-    let tw = term_width();
-    let box_inner = if tw >= 86 { tw.saturating_sub(6).clamp(76, 136) } else { tw.saturating_sub(4).clamp(30, 82) };
+    let (tw, th) = term_dims();
+    let box_inner = if tw >= 86 { tw.saturating_sub(6).clamp(76, 196) } else { tw.saturating_sub(4).clamp(30, 82) };
     let box_total = box_inner + 2;
     let margin = " ".repeat(if tw > box_total + 2 { (tw - box_total) / 2 } else { 1 });
 
-    println!();
     let audio_tag = if play_audio { " [AUDIO]" } else { "" };
-    let full_title = format!(" #{:04} {} - {} [{}]{} ", id, name, data["genus"].as_str().unwrap_or(""), data["generation"].as_str().unwrap_or(""), audio_tag);
-    let short_title = format!(" #{:04} {} [{}]{} ", id, name, data["generation"].as_str().unwrap_or(""), audio_tag);
+    let hd_tag = if hd_mode { " [HD]" } else { "" };
+    let full_title = format!(" #{:04} {} - {} [{}]{}{} ", id, name, data["genus"].as_str().unwrap_or(""), data["generation"].as_str().unwrap_or(""), hd_tag, audio_tag);
+    let short_title = format!(" #{:04} {} [{}]{}{} ", id, name, data["generation"].as_str().unwrap_or(""), hd_tag, audio_tag);
     let title_str = if full_title.chars().count() <= box_total { full_title } else if short_title.chars().count() <= box_total { short_title } else { short_title.chars().take(box_total).collect() };
     let rem = box_total.saturating_sub(title_str.chars().count());
-    let banner = format!("{}{}{}", "━".repeat(rem / 2), title_str, "━".repeat(rem - rem / 2));
-    println!("{}{}\n", margin, banner.truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold());
+    let banner = format!("{}{}", margin, format!("{}{}{}", "━".repeat(rem / 2), title_str, "━".repeat(rem - rem / 2)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold());
 
-    if !graphics::render_hd_artwork(data, is_wild_shiny) {
-        let is_big = tw >= 120;
-        let sprite_max_w = if is_big { ((tw.saturating_sub(14)) / 3).clamp(36, 62) as u32 } else { (tw.saturating_sub(6) as u32).clamp(24, 56) };
-        let mut jobs: Vec<(String, String)> = Vec::new();
-        let norm_u = if is_big {
-            data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("")
-        } else {
-            data["normal_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork"].as_str()).unwrap_or("")
-        };
-        let shiny_u = if is_big {
-            data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| data["shiny_sprite"].as_str()).unwrap_or("")
-        } else {
-            data["shiny_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork_shiny"].as_str()).unwrap_or("")
-        };
-        if is_wild_shiny {
-            let u = if !shiny_u.is_empty() { shiny_u } else { norm_u };
-            if !u.is_empty() { jobs.push(("SHINY".to_string(), u.to_string())); }
-        } else {
-            if !norm_u.is_empty() { jobs.push(("NORMAL".to_string(), norm_u.to_string())); }
-            if !shiny_u.is_empty() && shiny_u != norm_u { jobs.push(("SHINY".to_string(), shiny_u.to_string())); }
-        }
-        if let Some(gal) = data["forms_gallery"].as_array() {
-            for item in gal {
-                let lbl = item["label"].as_str().unwrap_or("FORM");
-                let u = if is_wild_shiny {
-                    if is_big { item["hd_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| item["pixel_shiny"].as_str()).unwrap_or("") }
-                    else { item["pixel_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| item["hd_shiny"].as_str()).unwrap_or("") }
-                } else if is_big {
-                    item["hd"].as_str().filter(|s| !s.is_empty()).or_else(|| item["pixel"].as_str()).unwrap_or("")
-                } else {
-                    item["pixel"].as_str().filter(|s| !s.is_empty()).or_else(|| item["hd"].as_str()).unwrap_or("")
-                };
-                if !u.is_empty() {
-                    let tag = if is_wild_shiny { format!("{} SHINY", lbl) } else { lbl.to_string() };
-                    jobs.push((tag, u.to_string()));
-                }
-            }
-        }
-        let mut sprites: Vec<(String, usize, Vec<String>)> = Vec::new();
-        for chunk in jobs.chunks(8) {
-            let batch: Vec<(String, usize, Vec<String>)> = thread::scope(|s| {
-                let hs: Vec<_> = chunk.iter().map(|(l, u)| {
-                    let (l, u) = (l.clone(), u.clone());
-                    s.spawn(move || fetch_bytes(&u).map(|b| { let (w, ln) = graphics::render_sprite_lines(&b, sprite_max_w, false); (l, w, ln) }))
-                }).collect();
-                hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
-            });
-            sprites.extend(batch);
-        }
-        graphics::print_sprite_grid(&sprites, theme);
-    }
-
+    let mut card_lines: Vec<String> = Vec::new();
     let content_w = box_inner - 2;
-    println!("{}{}", margin, format!("╭{}╮", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2));
-    print_wrapped_box_row(&margin, "TYPE", &types.join(" / "), theme.primary, theme.secondary, content_w, theme);
-    print_wrapped_box_row(&margin, "ROLE", detect_archetype(&stats), theme.primary, theme.primary, content_w, theme);
-    print_wrapped_box_row(&margin, "ABILITIES", &abilities.join(", "), theme.primary, (235, 235, 240), content_w, theme);
+    card_lines.push(format!("{}{}", margin, format!("╭{}╮", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)));
+    push_wrapped_box_row(&mut card_lines, &margin, "TYPE", &types.join(" / "), theme.primary, theme.secondary, content_w, theme);
+    push_wrapped_box_row(&mut card_lines, &margin, "ROLE", detect_archetype(&stats), theme.primary, theme.primary, content_w, theme);
+    push_wrapped_box_row(&mut card_lines, &margin, "ABILITIES", &abilities.join(", "), theme.primary, (235, 235, 240), content_w, theme);
 
     let form_slugs: Vec<String> = data["form_slugs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
     if form_slugs.len() > 1 {
-        print_wrapped_box_row(&margin, "FORMS", &form_slugs.join(", "), theme.primary, (255, 215, 110), content_w, theme);
+        push_wrapped_box_row(&mut card_lines, &margin, "FORMS", &form_slugs.join(", "), theme.primary, (255, 215, 110), content_w, theme);
     }
 
     let evo_lines: Vec<String> = data["evo_lines"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -919,23 +1133,23 @@ pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play
         for (idx, line) in evo_lines.iter().enumerate() {
             let l = pad_right(if idx == 0 { "EVOLUTION" } else { "" }, 11).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold();
             let v = pad_right(line, val_w).truecolor(theme.secondary.0, theme.secondary.1, theme.secondary.2);
-            print_box_line(&margin, &format!("{}{}", l, v), theme);
+            push_box_line(&mut card_lines, &margin, &format!("{}{}", l, v), theme);
         }
     } else {
-        print_wrapped_box_row(&margin, "EVOLUTION", data["evolution"].as_str().unwrap_or(""), theme.primary, theme.secondary, content_w, theme);
+        push_wrapped_box_row(&mut card_lines, &margin, "EVOLUTION", data["evolution"].as_str().unwrap_or(""), theme.primary, theme.secondary, content_w, theme);
     }
-    print_wrapped_box_row(&margin, "SIZE/CATCH", &format!("{}m / {}kg | Catch: {}/255", data["height"].as_f64().unwrap_or(0.0), data["weight"].as_f64().unwrap_or(0.0), data["capture_rate"].as_i64().unwrap_or(0)), theme.primary, (210, 215, 225), content_w, theme);
+    push_wrapped_box_row(&mut card_lines, &margin, "SIZE/CATCH", &format!("{}m / {}kg | Catch: {}/255", data["height"].as_f64().unwrap_or(0.0), data["weight"].as_f64().unwrap_or(0.0), data["capture_rate"].as_i64().unwrap_or(0)), theme.primary, (210, 215, 225), content_w, theme);
 
     let (x4, x2, h, q, imm) = type_matchups(&types);
-    println!("{}{}", margin, format!("├{}┤", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2));
-    if !x4.is_empty() { print_wrapped_box_row(&margin, "4x WEAK", &x4.join(", "), (255, 70, 70), (255, 110, 110), content_w, theme); }
-    if !x2.is_empty() { print_wrapped_box_row(&margin, "2x WEAK", &x2.join(", "), (255, 145, 80), (255, 180, 120), content_w, theme); }
-    if !imm.is_empty() { print_wrapped_box_row(&margin, "0x IMMUNE", &imm.join(", "), (120, 235, 255), (160, 245, 255), content_w, theme); }
+    card_lines.push(format!("{}{}", margin, format!("├{}┤", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)));
+    if !x4.is_empty() { push_wrapped_box_row(&mut card_lines, &margin, "4x WEAK", &x4.join(", "), (255, 70, 70), (255, 110, 110), content_w, theme); }
+    if !x2.is_empty() { push_wrapped_box_row(&mut card_lines, &margin, "2x WEAK", &x2.join(", "), (255, 145, 80), (255, 180, 120), content_w, theme); }
+    if !imm.is_empty() { push_wrapped_box_row(&mut card_lines, &margin, "0x IMMUNE", &imm.join(", "), (120, 235, 255), (160, 245, 255), content_w, theme); }
     let mut resists: Vec<String> = q.into_iter().map(|r| format!("{} (0.25x)", r)).collect();
     resists.extend(h);
-    if !resists.is_empty() { print_wrapped_box_row(&margin, "RESIST", &resists.join(", "), (95, 230, 130), (145, 235, 170), content_w, theme); }
+    if !resists.is_empty() { push_wrapped_box_row(&mut card_lines, &margin, "RESIST", &resists.join(", "), (95, 230, 130), (145, 235, 170), content_w, theme); }
 
-    println!("{}{}", margin, format!("├{}┤", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2));
+    card_lines.push(format!("{}{}", margin, format!("├{}┤", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)));
     let show_tag = content_w >= 34;
     let bar_w = if show_tag { content_w.saturating_sub(23) } else { content_w.saturating_sub(14) };
     let mut bst = 0;
@@ -947,57 +1161,154 @@ pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play
         } else {
             format!("{} {} {}", pad_right(s_name, 9).truecolor(theme.primary.0, theme.primary.1, theme.primary.2), format!("{:>3}", val).truecolor(255, 230, 120).bold(), stat_bar_colored(*val, bar_w))
         };
-        print_box_line(&margin, &row, theme);
+        push_box_line(&mut card_lines, &margin, &row, theme);
     }
-    print_box_line(&margin, &pad_right(&format!("BASE STAT TOTAL (BST): {}", bst), content_w).truecolor(255, 255, 255).bold().to_string(), theme);
-    println!("{}{}", margin, format!("╰{}╯", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2));
+    push_box_line(&mut card_lines, &margin, &pad_right(&format!("BASE STAT TOTAL (BST): {}", bst), content_w).truecolor(255, 255, 255).bold().to_string(), theme);
+    card_lines.push(format!("{}{}", margin, format!("╰{}╯", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)));
 
+    let mut details_lines: Vec<String> = Vec::new();
     if let Some(moves) = data["level_moves"].as_array() {
         if !moves.is_empty() {
-            println!("\n{}{}", margin, format!("NATURAL LEVEL-UP ATTACKS ({})", moves.len()).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold());
-            let cols = (box_inner / 24).clamp(1, 5);
+            details_lines.push(String::new());
+            details_lines.push(format!("{}{}", margin, format!("NATURAL LEVEL-UP ATTACKS ({})", moves.len()).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold()));
+            let cols = (box_inner / 24).clamp(1, 6);
             for chunk in moves.chunks(cols) {
                 let mut row_s = margin.clone();
                 for (i, m) in chunk.iter().enumerate() {
                     row_s.push_str(&format!("L{:02} {}", m[0].as_i64().unwrap_or(0), pad_right(m[1].as_str().unwrap_or(""), 17)));
                     if i + 1 < chunk.len() { row_s.push_str(" │ "); }
                 }
-                println!("{}", row_s.truecolor(220, 225, 235));
+                details_lines.push(row_s.truecolor(220, 225, 235).to_string());
             }
         }
     }
 
     let extract = |k: &str| -> Vec<String> { data[k].as_array().unwrap_or(&vec![]).iter().filter_map(|v| v.as_str().map(String::from)).collect() };
-    print_move_block(&margin, "ANIME & MOVIE ATTACKS", &extract("anime_moves"), box_inner, (255, 210, 80));
-    print_move_block(&margin, "MANGA ATTACKS", &extract("manga_moves"), box_inner, (255, 130, 210));
-    print_move_block(&margin, "TM / HM / TR ATTACKS", &extract("tm_moves"), box_inner, theme.secondary);
-    print_move_block(&margin, "MOVE TUTOR ATTACKS", &extract("tutor_moves"), box_inner, (110, 220, 255));
-    print_move_block(&margin, "EGG / BREEDING ATTACKS", &extract("egg_moves"), box_inner, (130, 235, 150));
+    push_move_block(&mut details_lines, &margin, "ANIME & MOVIE ATTACKS", &extract("anime_moves"), box_inner, (255, 210, 80));
+    push_move_block(&mut details_lines, &margin, "MANGA ATTACKS", &extract("manga_moves"), box_inner, (255, 130, 210));
+    push_move_block(&mut details_lines, &margin, "TM / HM / TR ATTACKS", &extract("tm_moves"), box_inner, theme.secondary);
+    push_move_block(&mut details_lines, &margin, "MOVE TUTOR ATTACKS", &extract("tutor_moves"), box_inner, (110, 220, 255));
+    push_move_block(&mut details_lines, &margin, "EGG / BREEDING ATTACKS", &extract("egg_moves"), box_inner, (130, 235, 150));
 
     let sp_low = data["species"].as_str().unwrap_or(name).to_lowercase();
     let theories = fan_theories(&sp_low);
     if !theories.is_empty() {
-        println!("\n{}{}", margin, "FAN THEORIES & LORE".truecolor(255, 110, 175).bold());
+        details_lines.push(String::new());
+        details_lines.push(format!("{}{}", margin, "FAN THEORIES & LORE".truecolor(255, 110, 175).bold()));
         for (i, th) in theories.iter().enumerate() {
             for (wi, wl) in wrap_text(th, box_inner.saturating_sub(4)).iter().enumerate() {
-                if wi == 0 { println!("{}{}. {}", margin, (i + 1).to_string().truecolor(255, 110, 175).bold(), wl.italic()); }
-                else { println!("{}   {}", margin, wl.italic()); }
+                if wi == 0 { details_lines.push(format!("{}{}. {}", margin, (i + 1).to_string().truecolor(255, 110, 175).bold(), wl.italic())); }
+                else { details_lines.push(format!("{}   {}", margin, wl.italic())); }
             }
         }
     }
 
-    println!("\n{}{}", margin, "POKEDEX LORE, BIOLOGY & TRIVIA".truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold());
+    details_lines.push(String::new());
+    details_lines.push(format!("{}{}", margin, "POKEDEX LORE, BIOLOGY & TRIVIA".truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold()));
     if let Some(lore) = data["lore"].as_array() {
         for (i, l) in lore.iter().take(max_facts).enumerate() {
             if let Some(text) = l.as_str() {
                 for (wi, wl) in wrap_text(text, box_inner.saturating_sub(4)).iter().enumerate() {
-                    if wi == 0 { println!("{}{:>2}. {}", margin, (i + 1).to_string().truecolor(theme.secondary.0, theme.secondary.1, theme.secondary.2).bold(), wl); }
-                    else { println!("{}    {}", margin, wl); }
+                    if wi == 0 { details_lines.push(format!("{}{:>2}. {}", margin, (i + 1).to_string().truecolor(theme.secondary.0, theme.secondary.1, theme.secondary.2).bold(), wl)); }
+                    else { details_lines.push(format!("{}    {}", margin, wl)); }
                 }
             }
         }
     }
-    println!();
+    details_lines.push(String::new());
+
+    if hd_mode {
+        if io::stdout().is_terminal() && USE_PAGER.load(Ordering::Relaxed) {
+            let mut out = io::stdout();
+            let _ = write!(out, "\x1b[2J\x1b[H");
+            let _ = out.flush();
+        }
+        println!("\n{}\n", banner);
+        if graphics::render_hd_artwork(data, is_wild_shiny, box_total) {
+            for l in &card_lines { println!("{}", l); }
+            println!();
+            if !details_lines.is_empty() && wait_hd_prompt(&margin, theme.primary) {
+                let mut paged = vec![String::new(), banner.clone()];
+                paged.extend(details_lines);
+                run_top_pager(&paged, &format!("{} — ATTACKS & LORE", name), theme.primary);
+            }
+            if let Some(h) = audio_handle { let _ = h.join(); }
+            return;
+        }
+    }
+
+    let mut jobs: Vec<(String, String)> = Vec::new();
+    let norm_u = if hd_mode {
+        data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("")
+    } else {
+        data["normal_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork"].as_str()).unwrap_or("")
+    };
+    let shiny_u = if hd_mode {
+        data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| data["shiny_sprite"].as_str()).unwrap_or("")
+    } else {
+        data["shiny_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork_shiny"].as_str()).unwrap_or("")
+    };
+    if is_wild_shiny {
+        let u = if !shiny_u.is_empty() { shiny_u } else { norm_u };
+        if !u.is_empty() { jobs.push(("SHINY".to_string(), u.to_string())); }
+    } else {
+        if !norm_u.is_empty() { jobs.push(("NORMAL".to_string(), norm_u.to_string())); }
+        if !shiny_u.is_empty() && shiny_u != norm_u { jobs.push(("SHINY".to_string(), shiny_u.to_string())); }
+    }
+    if let Some(gal) = data["forms_gallery"].as_array() {
+        for item in gal {
+            let lbl = item["label"].as_str().unwrap_or("FORM");
+            let u = if is_wild_shiny {
+                if hd_mode { item["hd_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| item["pixel_shiny"].as_str()).unwrap_or("") }
+                else { item["pixel_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| item["hd_shiny"].as_str()).unwrap_or("") }
+            } else if hd_mode {
+                item["hd"].as_str().filter(|s| !s.is_empty()).or_else(|| item["pixel"].as_str()).unwrap_or("")
+            } else {
+                item["pixel"].as_str().filter(|s| !s.is_empty()).or_else(|| item["hd"].as_str()).unwrap_or("")
+            };
+            if !u.is_empty() {
+                let tag = if is_wild_shiny { format!("{} SHINY", lbl) } else { lbl.to_string() };
+                jobs.push((tag, u.to_string()));
+            }
+        }
+    }
+
+    let n = jobs.len().max(1);
+    let cols = if tw < 66 || n == 1 { 1 }
+        else if n == 2 { 2 }
+        else if n == 3 { if tw >= 100 { 3 } else { 2 } }
+        else if tw >= 140 { 4 } else if tw >= 96 { 3 } else { 2 };
+    let gap = if tw >= 120 { 6 } else { 4 };
+    let max_tile_w = ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols)
+        .clamp(24, if cols == 1 { 88 } else if cols == 2 { 78 } else if cols == 3 { 58 } else { 48 }) as u32;
+    let max_rows = if th >= 48 { 28 } else if th >= 36 { 24 } else if th >= 26 { 19 } else { 14 };
+    let max_px_h = (max_rows * 2) as u32;
+    let max_upscale = if tw >= 150 && th >= 36 { 2.5f32 } else if tw >= 100 && th >= 26 { 1.85 } else { 1.2 };
+
+    let mut sprites: Vec<(String, usize, Vec<String>)> = Vec::new();
+    for chunk in jobs.chunks(8) {
+        let batch: Vec<(String, usize, Vec<String>)> = thread::scope(|s| {
+            let hs: Vec<_> = chunk.iter().map(|(l, u)| {
+                let (l, u) = (l.clone(), u.clone());
+                s.spawn(move || fetch_bytes(&u).map(|b| {
+                    let (w, ln) = render_dynamic_sprite(&b, max_tile_w, max_px_h, max_upscale);
+                    (l, w, ln)
+                }))
+            }).collect();
+            hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+        });
+        sprites.extend(batch);
+    }
+
+    let mut page: Vec<String> = Vec::new();
+    page.push(String::new());
+    page.push(banner);
+    page.push(String::new());
+    page.extend(build_sprite_grid_lines(&sprites, theme, tw, box_total));
+    page.extend(card_lines);
+    page.extend(details_lines);
+
+    run_top_pager(&page, &format!("#{:04} {}", id, name), theme.primary);
     if let Some(h) = audio_handle { let _ = h.join(); }
 }
 
@@ -1022,10 +1333,10 @@ fn print_help() {
     println!("    pokefact                            Random Pokemon (1/25 Shiny chance)");
     println!("    pokefact <name/form> | -p <form>    Lookup any Pokemon or Mega/Gmax/Regional form");
     println!("    pokefact -i <id>                    Lookup by National Dex # (1-1025)");
-    println!("    Flags: -a (cry)  --animate (10s)  --infi (loop)  --shiny  --all  --export  -r");
-    println!("    {}", "Ex: pokefact mewtwo-mega-x --animate --infi  |  pokefact gmax charizard --animate --shiny".dimmed());
+    println!("    Flags: -hd/--hd (HD Sixel/Kitty art)  -a (cry)  --animate (10s)  --infi (loop)  --shiny  --all  --raw  --export  -r");
+    println!("    {}", "Ex: pokefact mewtwo  |  pokefact mewtwo -hd  |  pokefact charizard-gmax --animate --infi".dimmed());
     println!("\n  {}", "2. FULL-POWER VS ANALYZER & PLAYABLE RPG BATTLES".yellow().bold());
-    println!("    pokefact <p1> --vs <p2>             Epic AI vs AI duel to the death + VS banner");
+    println!("    pokefact <p1> --vs <p2>             Epic AI vs AI duel to the death + VS banner (add -hd for HD art)");
     println!("    pokefact <p1> --vs <p2> --animate   Live battle + scrollable move log until Q/Ctrl+C");
     println!("    pokefact --battle <p1>              Ranked Random Battle (Grandmaster Opponent)");
     println!("    pokefact --battle <p1> <p2>         Custom 1v1/6v6 form battle (--nomusic, --shiny)");
@@ -1035,7 +1346,7 @@ fn print_help() {
     println!("    pokefact --calc <p1> \"<move>\" <p2>  Lv.50 & Lv.100 damage & OHKO calculator");
     println!("    pokefact --type <t1> [t2]           Dual-type weakness & immunity chart");
     println!("    pokefact --quiz [-a]                Silhouette guessing quiz");
-    println!("    pokefact --daily [-a]               Global Pokemon of the Day + streak");
+    println!("    pokefact --daily [-a] [-hd]         Global Pokemon of the Day + streak");
     println!("    pokefact <name> --catch | --box     Catch into and view your PC Box");
     println!("    pokefact --fetch [name] | --banner  System info fetch / shell startup banner\n");
 }
@@ -1043,6 +1354,9 @@ fn print_help() {
 fn main() {
     #[cfg(windows)]
     {
+        if std::env::var("COLORTERM").is_err() {
+            std::env::set_var("COLORTERM", "truecolor");
+        }
         let _ = std::process::Command::new("cmd").args(["/C", "chcp 65001 > nul"]).status();
         let _ = colored::control::set_virtual_terminal(true);
     }
@@ -1055,8 +1369,12 @@ fn main() {
     let do_catch = args.iter().any(|a| a == "--catch");
     let show_all = args.iter().any(|a| a == "--all");
     let shiny_mode = args.iter().any(|a| a == "--shiny" || a == "-s");
+    let hd_mode = args.iter().any(|a| a == "-hd" || a == "--hd");
     let do_infi = args.iter().any(|a| a == "--infi");
     let do_animate = do_infi || args.iter().any(|a| a == "--animate");
+    if args.iter().any(|a| a == "--raw" || a == "--nopager") {
+        USE_PAGER.store(false, Ordering::Relaxed);
+    }
 
     let (mut do_export, mut export_dest) = (false, None);
     for a in &args {
@@ -1080,7 +1398,7 @@ fn main() {
 
     if args.iter().any(|a| a == "--quiz" || a == "-q") { modes::run_quiz_mode(play_audio); return; }
     if args.iter().any(|a| a == "--box" || a == "-b") { modes::show_box(); return; }
-    if args.iter().any(|a| a == "--daily") { modes::run_daily_mode(play_audio, true); return; }
+    if args.iter().any(|a| a == "--daily") { modes::run_daily_mode(play_audio, hd_mode); return; }
 
     if let Some(pos) = args.iter().position(|a| a == "--calc") {
         if pos + 3 < args.len() { modes::run_calc_mode(&args[pos + 1], &args[pos + 2], &args[pos + 3]); return; }
@@ -1107,10 +1425,10 @@ fn main() {
         } else if right.len() >= 2 {
             (right[0].to_string(), right[1..].join("-"))
         } else {
-            eprintln!("  {}", "Usage: pokefact <p1> --vs <p2> [--animate] [--infi] [--shiny] [-a]".red());
+            eprintln!("  {}", "Usage: pokefact <p1> --vs <p2> [--animate] [--infi] [--shiny] [-hd] [-a]".red());
             return;
         };
-        vs::run_vs_mode(&p1, &p2, play_audio, do_animate, do_infi, shiny_mode);
+        vs::run_vs_mode(&p1, &p2, play_audio, do_animate, do_infi, shiny_mode, hd_mode);
         return;
     }
 
@@ -1143,7 +1461,7 @@ fn main() {
     let pb = ProgressBar::new_spinner();
     pb.set_style(ProgressStyle::default_spinner().tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏").template("{spinner:.cyan} Fetching '{msg}'...").unwrap());
     pb.set_message(query.clone());
-    pb.enable_steady_tick(std::time::Duration::from_millis(80));
+    pb.enable_steady_tick(Duration::from_millis(80));
 
     let Some(data) = fetch_pokemon(&query, force_refresh) else {
         pb.finish_and_clear();
@@ -1155,7 +1473,7 @@ fn main() {
     if do_animate {
         graphics::play_animated_sprite(&data, do_infi, shiny_mode);
     } else {
-        display_pokemon(&data, shiny_mode || (is_random && rand_seed() % 25 == 0), if show_all { 200 } else { 25 }, play_audio, true);
+        display_pokemon(&data, shiny_mode || (is_random && rand_seed() % 25 == 0), if show_all { 200 } else { 25 }, play_audio, hd_mode);
     }
 
     if do_export { graphics::export_pokemon_card(&data, export_dest.as_deref()); }
