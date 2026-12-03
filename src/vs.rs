@@ -619,7 +619,7 @@ fn build_telemetry_rows(
     if !st_s2.is_empty() { rows.push(PaneRow::Text(pad_right(&format!("P2 Stg: {}", st_s2), tel_cw).yellow().to_string())); }
     rows.push(PaneRow::Sep);
 
-    let mut push_calcs = |hdr: &str, atk: &VsFighter, def: &VsFighter, col: Rgb| {
+    let push_calcs = |rows: &mut Vec<PaneRow>, hdr: &str, atk: &VsFighter, def: &VsFighter, col: Rgb| {
         rows.push(PaneRow::Text(pad_right(hdr, tel_cw).truecolor(col.0, col.1, col.2).bold().to_string()));
         let mut scored: Vec<(i32, String, Rgb)> = Vec::new();
         for mv in &atk.moves {
@@ -646,9 +646,9 @@ fn build_telemetry_rows(
         }
     };
 
-    push_calcs(&format!("{} MOVE CALCS", n1_short), &s1, &s2, f1.color);
+    push_calcs(&mut rows, &format!("{} MOVE CALCS", n1_short), &s1, &s2, f1.color);
     rows.push(PaneRow::Sep);
-    push_calcs(&format!("{} MOVE CALCS", n2_short), &s2, &s1, f2.color);
+    push_calcs(&mut rows, &format!("{} MOVE CALCS", n2_short), &s2, &s1, f2.color);
 
     if let Some(st) = active_step {
         rows.push(PaneRow::Sep);
