@@ -287,6 +287,84 @@ fn spec_to_move(s: &MoveSpec) -> BattleMove {
     }
 }
 
+pub fn fetch_move_detail(raw_slug: &str) -> Option<BattleMove> {
+    let slug = raw_slug.trim().to_lowercase().replace([' ', '_'], "-");
+    if slug.is_empty() { return None; }
+    if let Some(spec) = MOVE_DB.iter().find(|s| s.slug == slug.as_str()) {
+        return Some(spec_to_move(spec));
+    }
+    let cap = |s: &str| -> String {
+        let mut c = s.chars();
+        match c.next() {
+            None => String::new(),
+            Some(f) => f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase(),
+        }
+    };
+    let url = format!("https://pokeapi.co/api/v2/move/{}", slug);
+    let mut json: Option<Value> = None;
+    for _ in 0..2 {
+        if let Ok(resp) = ureq::get(&url).set("User-Agent", "pokefact/1.0").call() {
+            if let Ok(j) = resp.into_json::<Value>() {
+                json = Some(j);
+                break;
+            }
+        }
+    }
+    let j = json?;
+    let name = j["name"]
+        .as_str()
+        .unwrap_or(&slug)
+        .split('-')
+        .map(|w| cap(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mtype = cap(j["type"]["name"].as_str().unwrap_or("normal"));
+    let dc = j["damage_class"]["name"].as_str().unwrap_or("physical");
+    let power = j["power"].as_i64().unwrap_or(0) as i32;
+    let accuracy = j["accuracy"].as_i64().unwrap_or(100) as i32;
+    let pp = j["pp"].as_i64().unwrap_or(15).clamp(1, 40) as i32;
+    let priority = j["priority"].as_i64().unwrap_or(0) as i32;
+    let drain = j["meta"]["drain"].as_i64().unwrap_or(0) as i32;
+    let healing = j["meta"]["healing"].as_i64().unwrap_or(0) as i32;
+    let ailment = j["meta"]["ailment"]["name"]
+        .as_str()
+        .filter(|&a| a != "none")
+        .unwrap_or("")
+        .to_string();
+    let target = j["target"]["name"].as_str().unwrap_or("selected-pokemon");
+    let target_self = matches!(target, "user" | "users-field" | "user-and-allies");
+    let stat_changes: Vec<(String, i32)> = j["stat_changes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|sc| {
+                    Some((
+                        sc["stat"]["name"].as_str()?.to_string(),
+                        sc["change"].as_i64()? as i32,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(BattleMove {
+        name,
+        mtype,
+        power,
+        accuracy,
+        pp,
+        max_pp: pp,
+        is_physical: dc == "physical",
+        is_status: dc == "status",
+        priority,
+        drain,
+        healing,
+        ailment,
+        target_self,
+        stat_changes,
+    })
+}
+
 pub fn build_optimal_movepool(data: &Value, types: &[String], atk: i32, spa: i32, allow_gmax: bool) -> Vec<BattleMove> {
     let prefer_phys = atk >= spa;
     let mixed = (atk - spa).abs() <= 24;
