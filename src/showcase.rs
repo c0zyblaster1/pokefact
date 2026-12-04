@@ -116,6 +116,14 @@ impl ShowcaseMon {
         if !self.raw_frames.is_empty() { return; }
         self.raw_frames = fetch_animated_form_frames(&self.data, false, shiny, 36);
     }
+
+    fn active_gfx(&self, hd_mode: bool) -> Option<&DynamicImage> {
+        if hd_mode {
+            self.hd_img.as_ref().or(self.pixel_img.as_ref())
+        } else {
+            self.pixel_img.as_ref().or(self.hd_img.as_ref())
+        }
+    }
 }
 
 fn load_showcase_mon(query: &str, shiny: bool, want_hd: bool, want_anim: bool) -> Option<ShowcaseMon> {
@@ -511,11 +519,7 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
             "[F]Frm [S]Shn [H]HD [N]Nxt [Q]Quit".into()
         };
 
-        let active_gfx_img = if !anim_mode {
-            if hd_mode { mon.hd_img.as_ref().or(mon.pixel_img.as_ref()) }
-            else { mon.pixel_img.as_ref().or(mon.hd_img.as_ref()) }
-        } else { None };
-        let use_gfx = gfx_proto.is_some() && active_gfx_img.is_some();
+        let use_gfx = gfx_proto.is_some() && !anim_mode && mon.active_gfx(hd_mode).is_some();
 
         if is_split {
             let inner_h = box_h.saturating_sub(4).max(8);
@@ -563,7 +567,7 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
                 let _ = out.flush();
 
                 if gfx_needs_emit {
-                    if let Some(img) = active_gfx_img {
+                    if let Some(img) = mon.active_gfx(hd_mode) {
                         emit_gfx_at(&mut out, img, col0 + 2, row0 + 1, left_cw, inner_h, is_kitty, is_sixel, !hd_mode);
                     }
                     gfx_needs_emit = false;
@@ -645,7 +649,7 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
                 let _ = out.flush();
 
                 if gfx_needs_emit {
-                    if let Some(img) = active_gfx_img {
+                    if let Some(img) = mon.active_gfx(hd_mode) {
                         emit_gfx_at(&mut out, img, col0 + 2, row0 + 3, cw, art_h, is_kitty, is_sixel, !hd_mode);
                     }
                     gfx_needs_emit = false;
