@@ -1154,7 +1154,7 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                         let ar = i - arena_start_idx;
                         buf.push_str(&format!("\x1b[{};{}H{}", r1, col0, bv));
                         if vs_w > 0 && ar >= vs_top && ar < vs_top + vs_rows.len() {
-                            buf.push_str(&format!("\x1b[{};{}H{}", r1, vs_col, vs_rows[ar].truecolor(gold.0, gold.1, gold.2).bold()));
+                            buf.push_str(&format!("\x1b[{};{}H{}", r1, vs_col, vs_rows[ar - vs_top].truecolor(gold.0, gold.1, gold.2).bold()));
                         }
                         match &right_rows[i] {
                             PaneRow::Sep => {
