@@ -58,30 +58,119 @@ pub fn term_dims() -> (usize, usize) {
 
 pub fn term_width() -> usize { term_dims().0 }
 
+fn char_display_width(c: char) -> usize {
+    let u = c as u32;
+    if u == 0 || c.is_control() { return 0; }
+    if matches!(
+        u,
+        0x0300..=0x036F
+        | 0x1AB0..=0x1AFF
+        | 0x1DC0..=0x1DFF
+        | 0x200B..=0x200F
+        | 0x202A..=0x202E
+        | 0x2060..=0x206F
+        | 0x20D0..=0x20FF
+        | 0xFE00..=0xFE0F
+        | 0xFE20..=0xFE2F
+        | 0xE0100..=0xE01EF
+    ) {
+        return 0;
+    }
+    if matches!(
+        u,
+        0x1100..=0x115F
+        | 0x2329..=0x232A
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0xA4CF
+        | 0xA960..=0xA97C
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE10..=0xFE19
+        | 0xFE30..=0xFE6F
+        | 0xFF01..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1B000..=0x1B16F
+        | 0x1F300..=0x1FAFF
+        | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+pub fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn truncate_width(s: &str, max_width: usize) -> String {
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = char_display_width(ch);
+        if w + cw > max_width { break; }
+        out.push(ch);
+        w += cw;
+    }
+    out
+}
+
 pub fn pad_right(s: &str, width: usize) -> String {
-    let len = s.chars().count();
-    if len >= width { s.chars().take(width).collect() } else { format!("{}{}", s, " ".repeat(width - len)) }
+    let cut = truncate_width(s, width);
+    let len = display_width(&cut);
+    if len >= width { cut } else { format!("{}{}", cut, " ".repeat(width - len)) }
 }
 
 pub fn pad_left(s: &str, width: usize) -> String {
-    let len = s.chars().count();
-    if len >= width { s.chars().take(width).collect() } else { format!("{}{}", " ".repeat(width - len), s) }
+    let cut = truncate_width(s, width);
+    let len = display_width(&cut);
+    if len >= width { cut } else { format!("{}{}", " ".repeat(width - len), cut) }
 }
 
 pub fn center_str(s: &str, width: usize) -> String {
-    let len = s.chars().count();
-    if len >= width { return s.chars().take(width).collect(); }
+    let cut = truncate_width(s, width);
+    let len = display_width(&cut);
+    if len >= width { return cut; }
     let left = (width - len) / 2;
-    format!("{}{}{}", " ".repeat(left), s, " ".repeat(width - len - left))
+    format!("{}{}{}", " ".repeat(left), cut, " ".repeat(width - len - left))
 }
 
 pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     let max_width = max_width.max(12);
-    let (mut lines, mut current) = (Vec::new(), String::new());
+    let (mut lines, mut current, mut cur_w) = (Vec::new(), String::new(), 0usize);
     for word in text.split_whitespace() {
-        if current.is_empty() { current.push_str(word); }
-        else if current.chars().count() + 1 + word.chars().count() <= max_width { current.push(' '); current.push_str(word); }
-        else { lines.push(current); current = word.to_string(); }
+        let ww = display_width(word);
+        if ww > max_width {
+            if !current.is_empty() {
+                lines.push(current);
+                current = String::new();
+                cur_w = 0;
+            }
+            for ch in word.chars() {
+                let cw = char_display_width(ch);
+                if cur_w + cw > max_width && !current.is_empty() {
+                    lines.push(current);
+                    current = String::new();
+                    cur_w = 0;
+                }
+                current.push(ch);
+                cur_w += cw;
+            }
+            continue;
+        }
+        if current.is_empty() {
+            current.push_str(word);
+            cur_w = ww;
+        } else if cur_w + 1 + ww <= max_width {
+            current.push(' ');
+            current.push_str(word);
+            cur_w += 1 + ww;
+        } else {
+            lines.push(current);
+            current = word.to_string();
+            cur_w = ww;
+        }
     }
     if !current.is_empty() { lines.push(current); }
     if lines.is_empty() { lines.push(String::new()); }
@@ -1216,11 +1305,7 @@ fn push_move_block(out: &mut Vec<String>, margin: &str, title: &str, moves: &[St
     for line in wrap_text(&moves.join(", "), box_w) { out.push(format!("{}{}", margin, line.truecolor(215, 220, 230))); }
 }
 
-fn render_dynamic_sprite(bytes: &[u8], max_w: u32, max_px_h: u32, max_upscale: f32) -> (usize, Vec<String>) {
-    let frames = graphics::decode_gif_hq(bytes, 1);
-    let Some((img, _)) = frames.into_iter().next() else {
-        return (14, vec!["[Sprite Error]".to_string()]);
-    };
+fn render_dynamic_image(img: &image::DynamicImage, max_w: u32, max_px_h: u32, max_upscale: f32) -> (usize, Vec<String>) {
     let (cw, ch) = img.dimensions();
     let (tw, th) = if cw <= max_w && ch <= max_px_h {
         let k = (max_w / cw.max(1)).min(max_px_h / ch.max(1)).max(1);
@@ -1234,7 +1319,7 @@ fn render_dynamic_sprite(bytes: &[u8], max_w: u32, max_px_h: u32, max_upscale: f
         let raw_h = ((ch as f32 * sc).round() as u32).clamp(4, max_px_h.max(4));
         (w, (((raw_h + 1) / 2) * 2).clamp(4, max_px_h.max(4)))
     };
-    let resized = graphics::resize_hq(&img, tw, th);
+    let resized = graphics::resize_hq(img, tw, th);
     graphics::render_image_halfblock(&resized, false)
 }
 
@@ -1242,7 +1327,7 @@ fn build_sprite_grid_lines(sprites: &[(String, usize, Vec<String>)], theme: Them
     let mut out = Vec::new();
     if sprites.is_empty() { return out; }
     let eff_cols = cols.clamp(1, sprites.len());
-    let max_sprite_w = sprites.iter().map(|(l, w, _)| (*w).max(l.chars().count())).max().unwrap_or(28);
+    let max_sprite_w = sprites.iter().map(|(l, w, _)| (*w).max(display_width(l))).max().unwrap_or(28);
     let cell_w = ((box_total.saturating_sub(gap * eff_cols.saturating_sub(1))) / eff_cols).max(max_sprite_w);
 
     if eff_cols == 1 {
@@ -1314,8 +1399,10 @@ fn display_pokemon_inner(data: &Value, shiny_only: bool, wild_shiny: bool, max_f
     let hd_tag = if hd_mode { " [HD]" } else { "" };
     let full_title = format!(" #{:04} {} - {} [{}]{}{}{} ", id, name, data["genus"].as_str().unwrap_or(""), data["generation"].as_str().unwrap_or(""), cat_badge, hd_tag, audio_tag);
     let short_title = format!(" #{:04} {} [{}]{}{}{} ", id, name, data["generation"].as_str().unwrap_or(""), cat_badge, hd_tag, audio_tag);
-    let title_str = if full_title.chars().count() <= box_total { full_title } else if short_title.chars().count() <= box_total { short_title } else { short_title.chars().take(box_total).collect() };
-    let rem = box_total.saturating_sub(title_str.chars().count());
+    let title_str = if display_width(&full_title) <= box_total { full_title }
+        else if display_width(&short_title) <= box_total { short_title }
+        else { truncate_width(&short_title, box_total) };
+    let rem = box_total.saturating_sub(display_width(&title_str));
     let banner = format!("{}{}", margin, format!("{}{}{}", "━".repeat(rem / 2), title_str, "━".repeat(rem - rem / 2)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold());
 
     let mut card_lines: Vec<String> = Vec::new();
@@ -1459,49 +1546,62 @@ fn display_pokemon_inner(data: &Value, shiny_only: bool, wild_shiny: bool, max_f
 
     let rendered_gfx = if hd_mode {
         graphics::render_hd_artwork(data, shiny_only, box_total)
-    } else if tw >= 60 {
+    } else if tw >= 44 {
         graphics::render_pixel_gallery(data, shiny_only, wild_shiny, box_total)
     } else {
         false
     };
 
     if !rendered_gfx {
-        let mut jobs: Vec<(String, String)> = Vec::new();
-        let norm_u = if hd_mode {
-            data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("")
+        let mut jobs: Vec<(String, Vec<String>)> = Vec::new();
+        let norm_sp = data["normal_sprite"].as_str().unwrap_or("");
+        let shiny_sp = data["shiny_sprite"].as_str().unwrap_or("");
+        let norm_hd = data["hd_artwork"].as_str().unwrap_or("");
+        let shiny_hd = data["hd_artwork_shiny"].as_str().unwrap_or("");
+
+        let base_norm_urls = if hd_mode {
+            vec![norm_hd.to_string(), norm_sp.to_string()]
         } else {
-            data["normal_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork"].as_str()).unwrap_or("")
+            graphics::pixel_sprite_candidates(raw_slug, norm_sp, norm_hd, false)
         };
-        let shiny_u = if hd_mode {
-            data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| data["shiny_sprite"].as_str()).unwrap_or("")
+        let base_shiny_urls = if hd_mode {
+            vec![shiny_hd.to_string(), shiny_sp.to_string(), norm_hd.to_string()]
         } else {
-            data["shiny_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork_shiny"].as_str()).unwrap_or("")
+            graphics::pixel_sprite_candidates(raw_slug, shiny_sp, shiny_hd, true)
         };
 
         if shiny_only {
-            let u = if !shiny_u.is_empty() { shiny_u } else { norm_u };
-            if !u.is_empty() { jobs.push(("SHINY".to_string(), u.to_string())); }
+            if !base_shiny_urls.is_empty() { jobs.push(("SHINY".to_string(), base_shiny_urls)); }
         } else {
-            if !norm_u.is_empty() { jobs.push(("NORMAL".to_string(), norm_u.to_string())); }
-            if !shiny_u.is_empty() && shiny_u != norm_u { jobs.push(("SHINY".to_string(), shiny_u.to_string())); }
+            if !base_norm_urls.is_empty() { jobs.push(("NORMAL".to_string(), base_norm_urls)); }
+            if !base_shiny_urls.is_empty() { jobs.push(("SHINY".to_string(), base_shiny_urls)); }
         }
         if let Some(gal) = data["forms_gallery"].as_array() {
             for item in gal {
                 let lbl = item["label"].as_str().unwrap_or("FORM");
-                let u = if shiny_only {
+                let fslug = item["slug"].as_str().unwrap_or(lbl);
+                let fp = item["pixel"].as_str().unwrap_or("");
+                let fps = item["pixel_shiny"].as_str().unwrap_or("");
+                let fhd = item["hd"].as_str().unwrap_or("");
+                let fhds = item["hd_shiny"].as_str().unwrap_or("");
+
+                let urls = if shiny_only {
                     if hd_mode {
-                        item["hd_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| item["pixel_shiny"].as_str()).or_else(|| item["hd"].as_str()).unwrap_or("")
+                        vec![fhds.to_string(), fhd.to_string(), fps.to_string(), fp.to_string()]
                     } else {
-                        item["pixel_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| item["hd_shiny"].as_str()).or_else(|| item["pixel"].as_str()).unwrap_or("")
+                        let mut u = graphics::pixel_sprite_candidates(fslug, fps, fhds, true);
+                        if !fp.is_empty() { u.push(fp.to_string()); }
+                        if !fhd.is_empty() { u.push(fhd.to_string()); }
+                        u
                     }
                 } else if hd_mode {
-                    item["hd"].as_str().filter(|s| !s.is_empty()).or_else(|| item["pixel"].as_str()).unwrap_or("")
+                    vec![fhd.to_string(), fp.to_string()]
                 } else {
-                    item["pixel"].as_str().filter(|s| !s.is_empty()).or_else(|| item["hd"].as_str()).unwrap_or("")
+                    graphics::pixel_sprite_candidates(fslug, fp, fhd, false)
                 };
-                if !u.is_empty() {
+                if urls.iter().any(|u| !u.is_empty()) {
                     let tag = if shiny_only { format!("{} SHINY", lbl) } else { lbl.to_string() };
-                    jobs.push((tag, u.to_string()));
+                    jobs.push((tag, urls));
                 }
             }
         }
@@ -1521,10 +1621,10 @@ fn display_pokemon_inner(data: &Value, shiny_only: bool, wild_shiny: bool, max_f
         let mut sprites: Vec<(String, usize, Vec<String>)> = Vec::new();
         for chunk in jobs.chunks(8) {
             let batch: Vec<(String, usize, Vec<String>)> = thread::scope(|s| {
-                let hs: Vec<_> = chunk.iter().map(|(l, u)| {
-                    let (l, u) = (l.clone(), u.clone());
-                    s.spawn(move || fetch_bytes(&u).map(|b| {
-                        let (w, ln) = render_dynamic_sprite(&b, max_tile_w, max_px_h, max_upscale);
+                let hs: Vec<_> = chunk.iter().map(|(l, us)| {
+                    let (l, us) = (l.clone(), us.clone());
+                    s.spawn(move || graphics::fetch_first_image(&us).map(|img| {
+                        let (w, ln) = render_dynamic_image(&img, max_tile_w, max_px_h, max_upscale);
                         (l, w, ln)
                     }))
                 }).collect();
@@ -1564,9 +1664,9 @@ fn print_help() {
     println!("    pokefact                            Random Pokemon (1/25 Shiny chance)");
     println!("    pokefact <name/form> | -p <form>    Lookup any Pokemon or Mega/Gmax/Regional form");
     println!("    pokefact -i <id>                    Lookup by National Dex # (1-1025)");
-    println!("    pokefact --showcase [form]          Wallpaper & Lore desk showcase (-hd, --shiny, -a)");
+    println!("    pokefact --showcase [form]          Wallpaper & Lore desk showcase ([F] Forms, [S] Shiny, [H] HD)");
     println!("    Flags: -hd/--hd (HD Sixel/Kitty art)  -a (cry)  --animate (10s)  --infi (loop)  --shiny  --all  --export  -r");
-    println!("    {}", "Ex: pokefact mewtwo  |  pokefact mewtwo -hd  |  pokefact --showcase mewtwo-mega-y -hd".dimmed());
+    println!("    {}", "Ex: pokefact mewtwo  |  pokefact mewtwo -hd  |  pokefact --showcase mewtwo -hd".dimmed());
     println!("\n  {}", "2. BATTLE TOWER, VS ANALYZER & PLAYABLE RPG BATTLES".yellow().bold());
     println!("    pokefact --tower [p1,p2,p3]         7-floor roguelike gauntlet + Endless Floor 8+");
     println!("    pokefact <p1> --vs <p2>             Epic AI vs AI duel to the death (-hd, --animate)");
