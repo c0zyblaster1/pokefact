@@ -1,18 +1,20 @@
-use std::io::{self, Write};
+use std::env;
+use std::io::{self, Cursor, Write};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colored::*;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use image::{DynamicImage, GenericImageView};
+use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value;
 
 use crate::battle::{build_optimal_movepool, BattleMove};
 use crate::graphics::{
-    fetch_animated_form_frames, render_image_halfblock, render_vs_hd_artwork,
-    render_vs_pixel_artwork, resize_hq, vs_emblem,
+    detect_terminal_gfx, encode_sixel_opaque, fetch_animated_form_frames, render_image_halfblock,
+    render_vs_hd_artwork, render_vs_pixel_artwork, resize_hq, scale_pixel_art_for_gfx, vs_emblem,
 };
 use crate::{
     center_str, defensive_multipliers, detect_archetype, fetch_bytes, fetch_pokemon, get_stat,
@@ -115,7 +117,7 @@ impl Drop for VsScreenGuard {
             }
         }
         let mut out = io::stdout();
-        let _ = write!(out, "\x1b[?25h\x1b[?1049l");
+        let _ = write!(out, "\x1b_Ga=d,d=A\x1b\\\x1b[?25h\x1b[?1049l");
         let _ = out.flush();
     }
 }
@@ -584,7 +586,7 @@ fn bake_proportional_frames(
     raw1: &[(DynamicImage, u64)], h1: f32,
     raw2: &[(DynamicImage, u64)], h2: f32,
     usable_w: usize, max_rows: usize, max_upscale: f32,
-) -> (Vec<(usize, Vec<String>)>, Vec<(usize, Vec<String>)>) {
+) -> (Vec<(usize, Vec<String>, u64)>, Vec<(usize, Vec<String>, u64)>) {
     let max_px_h = (max_rows.max(3) * 2) as f32;
     let (v1, v2) = (visual_scale(h1), visual_scale(h2));
     let ref_v = v1.max(v2).max(0.95);
@@ -605,8 +607,8 @@ fn bake_proportional_frames(
     let mh1 = ((((max_px_h * f1).round() as u32 + 1) / 2) * 2).clamp(4, mh_cap);
     let mh2 = ((((max_px_h * f2).round() as u32 + 1) / 2) * 2).clamp(4, mh_cap);
 
-    let bake = |raw: &[(DynamicImage, u64)], mw: u32, mh: u32| -> Vec<(usize, Vec<String>)> {
-        if raw.is_empty() { return vec![(6, vec!["[Art]".into()])]; }
+    let bake = |raw: &[(DynamicImage, u64)], mw: u32, mh: u32| -> Vec<(usize, Vec<String>, u64)> {
+        if raw.is_empty() { return vec![(6, vec!["[Art]".into()], 160)]; }
         let (rw, rh) = raw[0].0.dimensions();
         let (fw, fh) = if rw <= mw && rh <= mh {
             let k = (mw / rw.max(1)).min(mh / rh.max(1)).max(1);
@@ -616,9 +618,76 @@ fn bake_proportional_frames(
             let sc = (mw as f32 / rw.max(1) as f32).min(mh as f32 / rh.max(1) as f32);
             (((rw as f32 * sc).round() as u32).clamp(4, mw), ((((rh as f32 * sc).round() as u32 + 1) / 2) * 2).clamp(4, mh))
         };
-        raw.iter().map(|(im, _)| render_image_halfblock(&resize_hq(im, fw, fh), false)).collect()
+        raw.iter().map(|(im, d)| {
+            let (sw, rows) = render_image_halfblock(&resize_hq(im, fw, fh), false);
+            (sw, rows, *d)
+        }).collect()
     };
     (bake(raw1, mw1, mh1), bake(raw2, mw2, mh2))
+}
+
+fn bake_fighter_gfx(
+    frames: &[(DynamicImage, u64)],
+    slot_w: usize,
+    arena_h: usize,
+    h_frac: f32,
+    is_kitty: bool,
+    is_sixel: bool,
+    kitty_id: u32,
+) -> (usize, usize, Vec<(String, u64)>) {
+    if frames.is_empty() || (!is_kitty && !is_sixel) {
+        return (1, 1, vec![]);
+    }
+    let safe_cols = slot_w.saturating_sub(2).max(6);
+    let safe_rows = arena_h.max(4);
+    let (cell_w, cell_h): (u32, u32) = if is_kitty { (10, 20) } else { (8, 16) };
+    let max_px_w = (safe_cols as u32) * cell_w;
+    let max_px_h = (((safe_rows as f32) * (cell_h as f32) * h_frac).round() as u32)
+        .clamp(36, (safe_rows as u32) * cell_h);
+
+    let first_r = scale_pixel_art_for_gfx(&frames[0].0, max_px_w, max_px_h);
+    let (rw, rh) = first_r.dimensions();
+    let used_cols = ((rw + cell_w - 1) / cell_w).clamp(1, safe_cols as u32) as usize;
+    let used_rows = ((rh + cell_h - 1) / cell_h).clamp(1, safe_rows as u32) as usize;
+    let bg: Rgb = if env::var("WT_SESSION").is_ok() { (12, 12, 12) } else { (0, 0, 0) };
+
+    let encoded: Vec<(String, u64)> = thread::scope(|s| {
+        let hs: Vec<_> = frames.iter().map(|(im, delay)| {
+            let d = *delay;
+            s.spawn(move || {
+                let mut resized = scale_pixel_art_for_gfx(im, max_px_w, max_px_h);
+                if resized.width() != rw || resized.height() != rh {
+                    resized = DynamicImage::ImageRgba8(resized)
+                        .resize_exact(rw, rh, FilterType::Nearest)
+                        .to_rgba8();
+                }
+                let payload = if is_kitty {
+                    let mut png_buf = Vec::new();
+                    let mut out = String::new();
+                    if DynamicImage::ImageRgba8(resized).write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png).is_ok() {
+                        let b64 = STANDARD.encode(&png_buf);
+                        let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
+                        out.push_str(&format!("\x1b_Ga=d,d=i,i={},q=2\x1b\\", kitty_id));
+                        for (i, ch) in chunks.iter().enumerate() {
+                            let more = usize::from(i + 1 < chunks.len());
+                            let st = std::str::from_utf8(ch).unwrap_or("");
+                            if i == 0 {
+                                out.push_str(&format!("\x1b_Ga=T,f=100,i={},q=2,c={},r={},m={};{}\x1b\\", kitty_id, used_cols, used_rows, more, st));
+                            } else {
+                                out.push_str(&format!("\x1b_Gm={};{}\x1b\\", more, st));
+                            }
+                        }
+                    }
+                    out
+                } else {
+                    encode_sixel_opaque(&resized, bg)
+                };
+                (payload, d)
+            })
+        }).collect();
+        hs.into_iter().filter_map(|h| h.join().ok()).filter(|(p, _)| !p.is_empty()).collect()
+    });
+    (used_cols, used_rows, encoded)
 }
 
 fn build_telemetry_rows(
@@ -710,16 +779,20 @@ fn build_telemetry_rows(
 
 fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, steps: &[VsStep], winner: &str, auto_loop: bool, shiny: bool) {
     let (raw1, raw2) = thread::scope(|s| {
-        let h1 = s.spawn(|| fetch_animated_form_frames(d1, false, shiny, 20));
-        let h2 = s.spawn(|| fetch_animated_form_frames(d2, false, shiny, 20));
+        let h1 = s.spawn(|| fetch_animated_form_frames(d1, false, shiny, 36));
+        let h2 = s.spawn(|| fetch_animated_form_frames(d2, false, shiny, 36));
         (h1.join().unwrap_or_default(), h2.join().unwrap_or_default())
     });
 
+    let gfx_proto = detect_terminal_gfx();
     let _guard = VsScreenGuard::enter();
     let mut out = io::stdout();
-    let (start, gold) = (Instant::now(), (255, 215, 70));
+    let gold = (255, 215, 70);
+
     let mut cache_dims = (0usize, 0usize);
-    let (mut sp1_frames, mut sp2_frames) = (Vec::new(), Vec::new());
+    let (mut hb1_frames, mut hb2_frames) = (Vec::new(), Vec::new());
+    let (mut gfx1_frames, mut gfx2_frames): (Vec<(String, u64)>, Vec<(String, u64)>) = (Vec::new(), Vec::new());
+    let (mut uc1, mut ur1, mut uc2, mut ur2) = (1usize, 1usize, 1usize, 1usize);
 
     let mut step_idx: usize = 0;
     let mut phase: usize = 0;
@@ -730,14 +803,26 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
     let mut scroll_offset: usize = 0;
     let mut auto_follow = true;
     let mut phase_timer = Instant::now();
-    let mut last_draw = Instant::now() - Duration::from_secs(1);
+
+    let (mut f1_idx, mut f2_idx) = (0usize, 0usize);
+    let (mut next_f1, mut next_f2) = (Instant::now(), Instant::now());
+    let mut prev_p1_pose = (false, 0usize);
+    let mut prev_p2_pose = (false, 0usize);
+    let mut ui_dirty = true;
+    let mut full_clear = true;
+    let mut p1_dirty = true;
+    let mut p2_dirty = true;
+    let mut last_win_flash = Instant::now();
+    let mut win_flash = false;
 
     loop {
+        let now = Instant::now();
+
         if !paused && !finished {
             let base_ms: u64 = if phase == 4 { 380 } else if phase == 6 { 1050 } else { 210 };
             let target_ms = (base_ms as f32 / speeds[spd_i]).round().max(60.0) as u64;
             if phase_timer.elapsed() >= Duration::from_millis(target_ms) {
-                phase_timer = Instant::now();
+                phase_timer = now;
                 if phase < 6 {
                     phase += 1;
                 } else if step_idx + 1 < steps.len() {
@@ -750,10 +835,15 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                 } else {
                     finished = true;
                 }
+                ui_dirty = true;
             }
+        } else if finished && last_win_flash.elapsed() >= Duration::from_millis(360) {
+            win_flash = !win_flash;
+            last_win_flash = now;
+            ui_dirty = true;
         }
 
-        if event::poll(Duration::from_millis(20)).unwrap_or(false) {
+        if event::poll(Duration::from_millis(16)).unwrap_or(false) {
             if let Ok(ev) = event::read() {
                 match ev {
                     Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
@@ -783,19 +873,20 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                             KeyCode::Char('-') | KeyCode::Char('_') => { spd_i = spd_i.saturating_sub(1); }
                             _ => {}
                         }
-                        last_draw = Instant::now() - Duration::from_secs(1);
+                        ui_dirty = true;
                     }
-                    Event::Resize(_, _) => { last_draw = Instant::now() - Duration::from_secs(1); }
+                    Event::Resize(_, _) => {
+                        cache_dims = (0, 0);
+                        ui_dirty = true;
+                        full_clear = true;
+                    }
                     _ => {}
                 }
             }
         }
 
-        if last_draw.elapsed() < Duration::from_millis(85) { continue; }
-        last_draw = Instant::now();
-
         let (tw, th) = term_dims();
-        let show_tel = tw >= 120 && th >= 24;
+        let show_tel = tw >= 120 && th >= 26;
         let is_micro = tw < 38 || th < 17;
         let tel_cw: usize = if show_tel { if tw >= 165 { 36 } else { 32 } } else { 0 };
         let tel_in: usize = if show_tel { tel_cw + 2 } else { 0 };
@@ -810,20 +901,44 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         let is_wide = cw >= 78;
         let is_big = cw >= 108 && th >= 32;
         let margin = if is_micro { String::new() } else { " ".repeat(if tw > total_w + 1 { (tw - total_w) / 2 } else { 0 }) };
+        let col0 = margin.len() + 1;
 
-        let log_view_rows: usize = if is_micro { 2 } else if is_big { 9 } else if th >= 34 { 7 } else if th >= 26 { 5 } else { 3 };
-        let hud_overhead: usize = if is_big { 13 } else if is_wide { 12 } else { 11 };
+        let log_view_rows: usize = if is_micro { 2 } else if is_big { 8 } else if th >= 34 { 6 } else if th >= 26 { 4 } else { 3 };
+        let hud_overhead: usize = if is_wide { 12 } else { 11 };
         let max_sp_rows: usize = if is_big { th.saturating_sub(hud_overhead + log_view_rows).clamp(8, 26) }
-            else if is_wide { th.saturating_sub(hud_overhead + log_view_rows).clamp(6, 19) }
+            else if is_wide { th.saturating_sub(hud_overhead + log_view_rows).clamp(6, 20) }
             else if is_micro { th.saturating_sub(9 + log_view_rows).clamp(3, 6) }
-            else { th.saturating_sub(11 + log_view_rows).clamp(4, 13) };
+            else { th.saturating_sub(11 + log_view_rows).clamp(5, 14) };
 
-        let vs_reserve: usize = if is_big { 19 } else if is_wide { 15 } else if is_micro { 4 } else { 12 };
-        let max_upscale: f32 = if is_big { 2.5 } else if is_wide { 1.85 } else { 1.15 };
+        let vs_w_gfx = if cw >= 60 { 15 } else if cw >= 42 { 11 } else if cw >= 28 { 6 } else { 2 };
+        let slot_w_gfx = cw.saturating_sub(vs_w_gfx + 2) / 2;
+        let use_gfx = gfx_proto.is_some() && !is_micro && slot_w_gfx >= 12 && max_sp_rows >= 5;
 
         if cache_dims != (tw, th) {
             cache_dims = (tw, th);
-            (sp1_frames, sp2_frames) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, cw.saturating_sub(vs_reserve), max_sp_rows, max_upscale);
+            if use_gfx {
+                let (is_kitty, is_sixel) = gfx_proto.unwrap();
+                let (v1, v2) = (visual_scale(f1.height_m), visual_scale(f2.height_m));
+                let ref_v = v1.max(v2).max(0.95);
+                let (hf1, hf2) = ((v1 / ref_v).clamp(0.58, 1.0), (v2 / ref_v).clamp(0.58, 1.0));
+                let ((c1, r1, g1), (c2, r2, g2)) = thread::scope(|s| {
+                    let j1 = s.spawn(|| bake_fighter_gfx(&raw1, slot_w_gfx, max_sp_rows, hf1, is_kitty, is_sixel, 78));
+                    let j2 = s.spawn(|| bake_fighter_gfx(&raw2, slot_w_gfx, max_sp_rows, hf2, is_kitty, is_sixel, 79));
+                    (j1.join().unwrap(), j2.join().unwrap())
+                });
+                uc1 = c1; ur1 = r1; gfx1_frames = g1;
+                uc2 = c2; ur2 = r2; gfx2_frames = g2;
+            } else {
+                let vs_reserve: usize = if is_big { 19 } else if is_wide { 15 } else if is_micro { 4 } else { 12 };
+                let max_upscale: f32 = if is_big { 2.5 } else if is_wide { 1.85 } else { 1.15 };
+                (hb1_frames, hb2_frames) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, cw.saturating_sub(vs_reserve), max_sp_rows, max_upscale);
+            }
+            f1_idx = 0; f2_idx = 0;
+            next_f1 = now; next_f2 = now;
+            full_clear = true;
+            ui_dirty = true;
+            p1_dirty = true;
+            p2_dirty = true;
         }
 
         let (hp1, hp2, st1, st2, it1, it2, stg1, stg2, wth, logged_count) = if steps.is_empty() {
@@ -837,49 +952,6 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
             else { (cur.hp1_before, cur.hp2_before, cur.st1, cur.st2, cur.it1, cur.it2, cur.stg1, cur.stg2, cur.weather, step_idx + 1) }
         };
 
-        let tick = (start.elapsed().as_millis() / 165) as usize;
-        let state_str = if finished { format!("WINNER: {}", winner) }
-            else if paused { format!("PAUSED {}/{}", step_idx + 1, steps.len()) }
-            else { format!("{:.1}x Move {}/{}", speeds[spd_i], step_idx + 1, steps.len()) };
-        let top_title = if is_micro { format!("{} | Q", state_str) }
-            else if is_wide { format!("POKEFACT VS ANALYZER  |  {}  |  WEATHER: {}  |  Q / Ctrl+C", state_str, wth.tag()) }
-            else { format!("VS ANALYZER | {} | Q", state_str) };
-
-        let mut left_rows: Vec<PaneRow> = Vec::new();
-        left_rows.push(PaneRow::Text(center_str(&top_title, cw).truecolor(gold.0, gold.1, gold.2).bold().to_string()));
-        left_rows.push(PaneRow::Sep);
-
-        if is_wide {
-            let side_w = (cw.saturating_sub(4)) / 2;
-            let mid_sp = cw.saturating_sub(side_w * 2);
-            let n1 = fmt_hud_name(&f1.name, f1.height_m, st1, side_w);
-            let n2 = fmt_hud_name(&f2.name, f2.height_m, st2, side_w);
-            left_rows.push(PaneRow::Text(format!("{}{}{}", n1.truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), " ".repeat(mid_sp), n2.truecolor(f2.color.0, f2.color.1, f2.color.2).bold())));
-
-            let (hp1_s, hp2_s) = (format!("{}/{}", hp1, f1.max_hp), format!("{}/{}", hp2, f2.max_hp));
-            let hp_w = (if is_big { 22 } else { 15 }).min(side_w.saturating_sub(6 + hp1_s.len().max(hp2_s.len())).max(6));
-            let h1_draw = format!("HP {} {}", hp_bar(hp1, f1.max_hp, hp_w), hp1_s);
-            let h2_draw = format!("HP {} {}", hp_bar(hp2, f2.max_hp, hp_w), hp2_s);
-            let (h1_vis, h2_vis) = (6 + hp_w + hp1_s.len(), 6 + hp_w + hp2_s.len());
-            left_rows.push(PaneRow::Text(format!("{}{}{}{}{}", h1_draw, " ".repeat(side_w.saturating_sub(h1_vis)), " ".repeat(mid_sp), h2_draw, " ".repeat(side_w.saturating_sub(h2_vis)))));
-
-            let t1_info = format!("{} | {} | {} {}", f1.types.join("/"), f1.ability, it1.tag(), format_stages(&stg1));
-            let t2_info = format!("{} | {} | {} {}", f2.types.join("/"), f2.ability, it2.tag(), format_stages(&stg2));
-            left_rows.push(PaneRow::Text(format!("{}{}{}", pad_right(&t1_info, side_w).dimmed(), " ".repeat(mid_sp), pad_right(&t2_info, side_w).dimmed())));
-        } else {
-            let (hp1_s, hp2_s) = (format!("{}/{}", hp1, f1.max_hp), format!("{}/{}", hp2, f2.max_hp));
-            let max_hp_s = hp1_s.len().max(hp2_s.len());
-            let hp_w = (if is_micro { 4 } else if cw >= 48 { 12 } else { 7 }).min(cw.saturating_sub(max_hp_s + 10).max(3));
-            let name_w = cw.saturating_sub(hp_w + 4 + max_hp_s).max(6);
-            let n1 = fmt_hud_name(&f1.name, f1.height_m, st1, name_w);
-            let n2 = fmt_hud_name(&f2.name, f2.height_m, st2, name_w);
-            let (p1_vis, p2_vis) = (name_w + hp_w + 4 + hp1_s.len(), name_w + hp_w + 4 + hp2_s.len());
-            left_rows.push(PaneRow::Text(format!("{} {} {}{}", n1.truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), hp_bar(hp1, f1.max_hp, hp_w), hp1_s, " ".repeat(cw.saturating_sub(p1_vis)))));
-            left_rows.push(PaneRow::Text(format!("{} {} {}{}", n2.truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), hp_bar(hp2, f2.max_hp, hp_w), hp2_s, " ".repeat(cw.saturating_sub(p2_vis)))));
-        }
-
-        let ((w1, l1), (w2, l2)) = (&sp1_frames[tick % sp1_frames.len()], &sp2_frames[(tick + 1) % sp2_frames.len()]);
-        let arena_h = l1.len().max(l2.len()).max(3).min(max_sp_rows);
         let (hide1, hide2, sh1, sh2) = if finished || steps.is_empty() {
             (hp1 == 0, hp2 == 0, 0usize, 0usize)
         } else {
@@ -892,112 +964,306 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
             )
         };
 
-        let avail_mid = cw.saturating_sub(*w1 + *w2 + 2);
-        let (vs_w, vs_rows) = if *w1 + *w2 + 2 > cw { (0, vec![]) }
-            else if avail_mid < 6 { (2, vec!["VS"]) }
-            else { vs_emblem(avail_mid, arena_h) };
-        let avail = cw.saturating_sub(*w1 + *w2 + vs_w);
-        let left_m = (avail / 4 + sh1).min(avail);
-        let right_m = (avail / 4 + sh2).min(avail.saturating_sub(left_m));
-        let mid_tot = avail.saturating_sub(left_m + right_m);
-        let (m1, m2, vs_top) = (mid_tot / 2, mid_tot - mid_tot / 2, arena_h.saturating_sub(vs_rows.len()) / 2);
+        let p1_pose = (hide1, sh1);
+        let p2_pose = (hide2, sh2);
+        let p1_pose_changed = p1_pose != prev_p1_pose;
+        let p2_pose_changed = p2_pose != prev_p2_pose;
+        if p1_pose_changed { prev_p1_pose = p1_pose; p1_dirty = true; }
+        if p2_pose_changed { prev_p2_pose = p2_pose; p2_dirty = true; }
 
-        for r in 0..arena_h {
-            let (t1, t2) = (arena_h.saturating_sub(l1.len()), arena_h.saturating_sub(l2.len()));
-            let s1 = if hide1 || r < t1 { " ".repeat(*w1) } else { l1[r - t1].clone() };
-            let s2 = if hide2 || r < t2 { " ".repeat(*w2) } else { l2[r - t2].clone() };
-            let mid = if vs_w > 0 && r >= vs_top && r < vs_top + vs_rows.len() {
-                vs_rows[r - vs_top].truecolor(gold.0, gold.1, gold.2).bold().to_string()
-            } else { " ".repeat(vs_w) };
-            left_rows.push(PaneRow::Text(format!("{}{}{}{}{}{}{}", " ".repeat(left_m), s1, " ".repeat(m1), mid, " ".repeat(m2), s2, " ".repeat(right_m))));
-        }
-
-        let (fx_txt, fx_col) = if finished {
-            let col = if tick % 2 == 0 { gold } else { (90, 235, 115) };
-            (center_str(&format!("★ WINNER: {} ({} turns) ★", winner, steps.last().map(|s| s.turn).unwrap_or(1)), cw), col)
-        } else if let Some(cur) = steps.get(step_idx) {
-            let txt = if phase < 5 { fx_projectile(&cur.move_name, &cur.move_type, cur.is_status, cur.p1_attacks, phase, cw) }
-                else if cur.dmg > 0 { center_str(&format!("✖  -{} HP!  ✖", cur.dmg), cw) }
-                else { center_str("✦ EFFECT ✦", cw) };
-            let c = if phase >= 5 && cur.dmg > 0 { (255, 95, 95) } else { type_rgb(&cur.move_type) };
-            (txt, c)
-        } else { (String::new(), gold) };
-        left_rows.push(PaneRow::Text(pad_right(&fx_txt, cw).truecolor(fx_col.0, fx_col.1, fx_col.2).bold().to_string()));
-
-        left_rows.push(PaneRow::Sep);
-        let mut flat_log: Vec<(String, Rgb)> = Vec::new();
-        for (i, st) in steps.iter().take(logged_count).enumerate() {
-            let prefix = if !finished && i == step_idx { "▸ " } else { "  " };
-            for (li, line) in wrap_text(&st.log_text, cw.saturating_sub(2)).into_iter().enumerate() {
-                flat_log.push((format!("{}{}", if li == 0 { prefix } else { "  " }, line), st.col));
-            }
-        }
-        let max_scroll = flat_log.len().saturating_sub(log_view_rows);
-        if scroll_offset > max_scroll { scroll_offset = max_scroll; }
-        let end_line = flat_log.len().saturating_sub(scroll_offset);
-        let start_line = end_line.saturating_sub(log_view_rows);
-        for row_i in 0..log_view_rows {
-            if let Some((txt, col)) = flat_log.get(start_line + row_i) {
-                left_rows.push(PaneRow::Text(pad_right(txt, cw).truecolor(col.0, col.1, col.2).to_string()));
+        if now >= next_f1 {
+            let len = if use_gfx { gfx1_frames.len() } else { hb1_frames.len() };
+            if len > 1 && !hide1 {
+                f1_idx = (f1_idx + 1) % len;
+                let d = if use_gfx { gfx1_frames[f1_idx].1 } else { hb1_frames[f1_idx].2 };
+                next_f1 = now + Duration::from_millis(d.clamp(40, 220));
+                p1_dirty = true;
+                if !use_gfx { ui_dirty = true; }
             } else {
-                left_rows.push(PaneRow::Text(" ".repeat(cw)));
+                next_f1 = now + Duration::from_millis(120);
+            }
+        }
+        if now >= next_f2 {
+            let len = if use_gfx { gfx2_frames.len() } else { hb2_frames.len() };
+            if len > 1 && !hide2 {
+                f2_idx = (f2_idx + 1) % len;
+                let d = if use_gfx { gfx2_frames[f2_idx].1 } else { hb2_frames[f2_idx].2 };
+                next_f2 = now + Duration::from_millis(d.clamp(40, 220));
+                p2_dirty = true;
+                if !use_gfx { ui_dirty = true; }
+            } else {
+                next_f2 = now + Duration::from_millis(120);
             }
         }
 
-        left_rows.push(PaneRow::Sep);
-        let ctrl_bar = if cw >= 74 {
-            "[SPACE] Pause  [↑/↓] Scroll Log  [←/→] Step Move  [R] Replay  [+/-] Speed  [Q] Quit"
-        } else if cw >= 46 {
-            "[SPC]Pause [W/S]Scroll [N/B]Step [R]Replay [Q]Quit"
+        if !ui_dirty && !p1_dirty && !p2_dirty && !full_clear { continue; }
+
+        let arena_start_idx: usize = if is_wide { 5 } else { 4 };
+        let arena_start_row: usize = 2 + arena_start_idx;
+        let arena_h = if use_gfx {
+            max_sp_rows
         } else {
-            "[SPC]P [W/S]Log [R]Rep [Q]Quit"
+            let l1_h = hb1_frames.get(f1_idx % hb1_frames.len().max(1)).map(|(_, l, _)| l.len()).unwrap_or(3);
+            let l2_h = hb2_frames.get(f2_idx % hb2_frames.len().max(1)).map(|(_, l, _)| l.len()).unwrap_or(3);
+            l1_h.max(l2_h).max(3).min(max_sp_rows)
         };
-        left_rows.push(PaneRow::Text(center_str(ctrl_bar, cw).truecolor(175, 200, 225).to_string()));
 
-        let bv = "│".truecolor(gold.0, gold.1, gold.2).to_string();
-        let mut buf = String::with_capacity(20480);
-        buf.push_str("\x1b[?2026h\x1b[H");
-
-        if show_tel {
-            let mut right_rows = build_telemetry_rows(f1, f2, hp1, hp2, st1, st2, it1, it2, stg1, stg2, wth, steps.get(step_idx), tel_cw);
-            let total_rows = left_rows.len().max(right_rows.len());
-            while left_rows.len() < total_rows { left_rows.insert(left_rows.len() - 2, PaneRow::Text(" ".repeat(cw))); }
-            while right_rows.len() < total_rows { right_rows.push(PaneRow::Text(" ".repeat(tel_cw))); }
-
-            let top = format!("╭{}┬{}╮", "─".repeat(left_in), "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
-            buf.push_str(&format!("{}{}\x1b[K\r\n", margin, top));
-            for i in 0..total_rows {
-                match (&left_rows[i], &right_rows[i]) {
-                    (PaneRow::Sep, PaneRow::Sep) => {
-                        let s = format!("├{}┼{}┤", "─".repeat(left_in), "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
-                        buf.push_str(&format!("{}{}\x1b[K\r\n", margin, s));
-                    }
-                    (PaneRow::Sep, PaneRow::Text(r)) => {
-                        let ls = format!("├{}┤", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2);
-                        buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, ls, r, bv));
-                    }
-                    (PaneRow::Text(l), PaneRow::Sep) => {
-                        let rs = format!("├{}┤", "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
-                        buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, l, rs));
-                    }
-                    (PaneRow::Text(l), PaneRow::Text(r)) => {
-                        buf.push_str(&format!("{}{} {} {} {} {}\x1b[K\r\n", margin, bv, l, bv, r, bv));
-                    }
-                }
-            }
-            let bot = format!("╰{}┴{}╯", "─".repeat(left_in), "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
-            buf.push_str(&format!("{}{}\x1b[K\r\n\x1b[J\x1b[?2026l", margin, bot));
-        } else {
-            buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("╭{}╮", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2)));
-            for row in &left_rows {
-                match row {
-                    PaneRow::Sep => buf.push_str(&format!("{}{}\x1b[K\r\n", margin, format!("├{}┤", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2))),
-                    PaneRow::Text(l) => buf.push_str(&format!("{}{} {} {}\x1b[K\r\n", margin, bv, l, bv)),
-                }
-            }
-            buf.push_str(&format!("{}{}\x1b[K\r\n\x1b[J\x1b[?2026l", margin, format!("╰{}╯", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2)));
+        let mut buf = String::with_capacity(24576);
+        buf.push_str("\x1b[?2026h");
+        if full_clear {
+            buf.push_str("\x1b_Ga=d,d=A\x1b\\\x1b[2J\x1b[H");
+            ui_dirty = true;
+            p1_dirty = true;
+            p2_dirty = true;
         }
 
+        let (vs_w, vs_rows) = if use_gfx {
+            vs_emblem(vs_w_gfx + 2, arena_h)
+        } else {
+            let w1 = hb1_frames.get(f1_idx % hb1_frames.len().max(1)).map(|(w, _, _)| *w).unwrap_or(6);
+            let w2 = hb2_frames.get(f2_idx % hb2_frames.len().max(1)).map(|(w, _, _)| *w).unwrap_or(6);
+            let avail_mid = cw.saturating_sub(w1 + w2 + 2);
+            if w1 + w2 + 2 > cw { (0, vec![]) }
+            else if avail_mid < 6 { (2, vec!["VS"]) }
+            else { vs_emblem(avail_mid, arena_h) }
+        };
+
+        if ui_dirty {
+            let state_str = if finished { format!("WINNER: {}", winner) }
+                else if paused { format!("PAUSED {}/{}", step_idx + 1, steps.len()) }
+                else { format!("{:.1}x Move {}/{}", speeds[spd_i], step_idx + 1, steps.len()) };
+            let top_title = if is_micro { format!("{} | Q", state_str) }
+                else if is_wide { format!("POKEFACT VS ANALYZER  |  {}  |  WEATHER: {}  |  Q / Ctrl+C", state_str, wth.tag()) }
+                else { format!("VS ANALYZER | {} | Q", state_str) };
+
+            let mut left_rows: Vec<PaneRow> = Vec::new();
+            left_rows.push(PaneRow::Text(center_str(&top_title, cw).truecolor(gold.0, gold.1, gold.2).bold().to_string()));
+            left_rows.push(PaneRow::Sep);
+
+            if is_wide {
+                let side_w = (cw.saturating_sub(4)) / 2;
+                let mid_sp = cw.saturating_sub(side_w * 2);
+                let n1 = fmt_hud_name(&f1.name, f1.height_m, st1, side_w);
+                let n2 = fmt_hud_name(&f2.name, f2.height_m, st2, side_w);
+                left_rows.push(PaneRow::Text(format!("{}{}{}", n1.truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), " ".repeat(mid_sp), n2.truecolor(f2.color.0, f2.color.1, f2.color.2).bold())));
+
+                let (hp1_s, hp2_s) = (format!("{}/{}", hp1, f1.max_hp), format!("{}/{}", hp2, f2.max_hp));
+                let hp_w = (if is_big { 22 } else { 15 }).min(side_w.saturating_sub(6 + hp1_s.len().max(hp2_s.len())).max(6));
+                let h1_draw = format!("HP {} {}", hp_bar(hp1, f1.max_hp, hp_w), hp1_s);
+                let h2_draw = format!("HP {} {}", hp_bar(hp2, f2.max_hp, hp_w), hp2_s);
+                let (h1_vis, h2_vis) = (6 + hp_w + hp1_s.len(), 6 + hp_w + hp2_s.len());
+                left_rows.push(PaneRow::Text(format!("{}{}{}{}{}", h1_draw, " ".repeat(side_w.saturating_sub(h1_vis)), " ".repeat(mid_sp), h2_draw, " ".repeat(side_w.saturating_sub(h2_vis)))));
+
+                let t1_info = format!("{} | {} | {} {}", f1.types.join("/"), f1.ability, it1.tag(), format_stages(&stg1));
+                let t2_info = format!("{} | {} | {} {}", f2.types.join("/"), f2.ability, it2.tag(), format_stages(&stg2));
+                left_rows.push(PaneRow::Text(format!("{}{}{}", pad_right(&t1_info, side_w).dimmed(), " ".repeat(mid_sp), pad_right(&t2_info, side_w).dimmed())));
+            } else {
+                let (hp1_s, hp2_s) = (format!("{}/{}", hp1, f1.max_hp), format!("{}/{}", hp2, f2.max_hp));
+                let max_hp_s = hp1_s.len().max(hp2_s.len());
+                let hp_w = (if is_micro { 4 } else if cw >= 48 { 12 } else { 7 }).min(cw.saturating_sub(max_hp_s + 10).max(3));
+                let name_w = cw.saturating_sub(hp_w + 4 + max_hp_s).max(6);
+                let n1 = fmt_hud_name(&f1.name, f1.height_m, st1, name_w);
+                let n2 = fmt_hud_name(&f2.name, f2.height_m, st2, name_w);
+                let (p1_vis, p2_vis) = (name_w + hp_w + 4 + hp1_s.len(), name_w + hp_w + 4 + hp2_s.len());
+                left_rows.push(PaneRow::Text(format!("{} {} {}{}", n1.truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), hp_bar(hp1, f1.max_hp, hp_w), hp1_s, " ".repeat(cw.saturating_sub(p1_vis)))));
+                left_rows.push(PaneRow::Text(format!("{} {} {}{}", n2.truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), hp_bar(hp2, f2.max_hp, hp_w), hp2_s, " ".repeat(cw.saturating_sub(p2_vis)))));
+            }
+
+            if use_gfx {
+                for _ in 0..arena_h { left_rows.push(PaneRow::Text(String::new())); }
+            } else {
+                let (w1, l1, _) = &hb1_frames[f1_idx % hb1_frames.len().max(1)];
+                let (w2, l2, _) = &hb2_frames[f2_idx % hb2_frames.len().max(1)];
+                let avail = cw.saturating_sub(*w1 + *w2 + vs_w);
+                let left_m = (avail / 4 + sh1).min(avail);
+                let right_m = (avail / 4 + sh2).min(avail.saturating_sub(left_m));
+                let mid_tot = avail.saturating_sub(left_m + right_m);
+                let (m1, m2, vs_top) = (mid_tot / 2, mid_tot - mid_tot / 2, arena_h.saturating_sub(vs_rows.len()) / 2);
+                for r in 0..arena_h {
+                    let (t1, t2) = (arena_h.saturating_sub(l1.len()), arena_h.saturating_sub(l2.len()));
+                    let s1 = if hide1 || r < t1 { " ".repeat(*w1) } else { l1[r - t1].clone() };
+                    let s2 = if hide2 || r < t2 { " ".repeat(*w2) } else { l2[r - t2].clone() };
+                    let mid = if vs_w > 0 && r >= vs_top && r < vs_top + vs_rows.len() {
+                        vs_rows[r - vs_top].truecolor(gold.0, gold.1, gold.2).bold().to_string()
+                    } else { " ".repeat(vs_w) };
+                    left_rows.push(PaneRow::Text(format!("{}{}{}{}{}{}{}", " ".repeat(left_m), s1, " ".repeat(m1), mid, " ".repeat(m2), s2, " ".repeat(right_m))));
+                }
+            }
+
+            let (fx_txt, fx_col) = if finished {
+                let col = if win_flash { (90, 235, 115) } else { gold };
+                (center_str(&format!("★ WINNER: {} ({} turns) ★", winner, steps.last().map(|s| s.turn).unwrap_or(1)), cw), col)
+            } else if let Some(cur) = steps.get(step_idx) {
+                let txt = if phase < 5 { fx_projectile(&cur.move_name, &cur.move_type, cur.is_status, cur.p1_attacks, phase, cw) }
+                    else if cur.dmg > 0 { center_str(&format!("✖  -{} HP!  ✖", cur.dmg), cw) }
+                    else { center_str("✦ EFFECT ✦", cw) };
+                let c = if phase >= 5 && cur.dmg > 0 { (255, 95, 95) } else { type_rgb(&cur.move_type) };
+                (txt, c)
+            } else { (String::new(), gold) };
+            left_rows.push(PaneRow::Text(pad_right(&fx_txt, cw).truecolor(fx_col.0, fx_col.1, fx_col.2).bold().to_string()));
+
+            left_rows.push(PaneRow::Sep);
+            let mut flat_log: Vec<(String, Rgb)> = Vec::new();
+            for (i, st) in steps.iter().take(logged_count).enumerate() {
+                let prefix = if !finished && i == step_idx { "▸ " } else { "  " };
+                for (li, line) in wrap_text(&st.log_text, cw.saturating_sub(2)).into_iter().enumerate() {
+                    flat_log.push((format!("{}{}", if li == 0 { prefix } else { "  " }, line), st.col));
+                }
+            }
+            let max_scroll = flat_log.len().saturating_sub(log_view_rows);
+            if scroll_offset > max_scroll { scroll_offset = max_scroll; }
+            let end_line = flat_log.len().saturating_sub(scroll_offset);
+            let start_line = end_line.saturating_sub(log_view_rows);
+            for row_i in 0..log_view_rows {
+                if let Some((txt, col)) = flat_log.get(start_line + row_i) {
+                    left_rows.push(PaneRow::Text(pad_right(txt, cw).truecolor(col.0, col.1, col.2).to_string()));
+                } else {
+                    left_rows.push(PaneRow::Text(" ".repeat(cw)));
+                }
+            }
+
+            left_rows.push(PaneRow::Sep);
+            let ctrl_bar = if cw >= 74 {
+                "[SPACE] Pause  [↑/↓] Scroll Log  [←/→] Step Move  [R] Replay  [+/-] Speed  [Q] Quit"
+            } else if cw >= 46 {
+                "[SPC]Pause [W/S]Scroll [N/B]Step [R]Replay [Q]Quit"
+            } else {
+                "[SPC]P [W/S]Log [R]Rep [Q]Quit"
+            };
+            left_rows.push(PaneRow::Text(center_str(ctrl_bar, cw).truecolor(175, 200, 225).to_string()));
+
+            let bv = "│".truecolor(gold.0, gold.1, gold.2).to_string();
+            let mid_col = col0 + 1 + left_in;
+            let vs_col = col0 + 2 + cw.saturating_sub(vs_w) / 2;
+            let vs_top = arena_h.saturating_sub(vs_rows.len()) / 2;
+
+            if show_tel {
+                let mut right_rows = build_telemetry_rows(f1, f2, hp1, hp2, st1, st2, it1, it2, stg1, stg2, wth, steps.get(step_idx), tel_cw);
+                let max_body = th.saturating_sub(2).max(left_rows.len());
+                right_rows.truncate(max_body);
+                let total_rows = left_rows.len().max(right_rows.len());
+                while left_rows.len() < total_rows { left_rows.insert(left_rows.len() - 2, PaneRow::Text(" ".repeat(cw))); }
+                while right_rows.len() < total_rows { right_rows.push(PaneRow::Text(" ".repeat(tel_cw))); }
+
+                let top = format!("╭{}┬{}╮", "─".repeat(left_in), "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
+                buf.push_str(&format!("\x1b[1;{}H{}", col0, top));
+                for i in 0..total_rows {
+                    let r1 = 2 + i;
+                    let is_arena_row = use_gfx && i >= arena_start_idx && i < arena_start_idx + arena_h;
+                    if is_arena_row {
+                        let ar = i - arena_start_idx;
+                        buf.push_str(&format!("\x1b[{};{}H{}", r1, col0, bv));
+                        if vs_w > 0 && ar >= vs_top && ar < vs_top + vs_rows.len() {
+                            buf.push_str(&format!("\x1b[{};{}H{}", r1, vs_col, vs_rows[ar].truecolor(gold.0, gold.1, gold.2).bold()));
+                        }
+                        match &right_rows[i] {
+                            PaneRow::Sep => {
+                                let rs = format!("├{}┤", "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
+                                buf.push_str(&format!("\x1b[{};{}H{}", r1, mid_col, rs));
+                            }
+                            PaneRow::Text(r) => {
+                                buf.push_str(&format!("\x1b[{};{}H{} {} {}", r1, mid_col, bv, r, bv));
+                            }
+                        }
+                    } else {
+                        match (&left_rows[i], &right_rows[i]) {
+                            (PaneRow::Sep, PaneRow::Sep) => {
+                                let s = format!("├{}┼{}┤", "─".repeat(left_in), "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
+                                buf.push_str(&format!("\x1b[{};{}H{}", r1, col0, s));
+                            }
+                            (PaneRow::Sep, PaneRow::Text(r)) => {
+                                let ls = format!("├{}┤", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2);
+                                buf.push_str(&format!("\x1b[{};{}H{} {} {}", r1, col0, ls, r, bv));
+                            }
+                            (PaneRow::Text(l), PaneRow::Sep) => {
+                                let rs = format!("├{}┤", "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
+                                buf.push_str(&format!("\x1b[{};{}H{} {} {}", r1, col0, bv, l, rs));
+                            }
+                            (PaneRow::Text(l), PaneRow::Text(r)) => {
+                                buf.push_str(&format!("\x1b[{};{}H{} {} {} {} {}", r1, col0, bv, l, bv, r, bv));
+                            }
+                        }
+                    }
+                }
+                let bot = format!("╰{}┴{}╯", "─".repeat(left_in), "─".repeat(tel_in)).truecolor(gold.0, gold.1, gold.2);
+                buf.push_str(&format!("\x1b[{};{}H{}", 2 + total_rows, col0, bot));
+            } else {
+                let top = format!("╭{}╮", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2);
+                buf.push_str(&format!("\x1b[1;{}H{}", col0, top));
+                for (i, row) in left_rows.iter().enumerate() {
+                    let r1 = 2 + i;
+                    let is_arena_row = use_gfx && i >= arena_start_idx && i < arena_start_idx + arena_h;
+                    if is_arena_row {
+                        let ar = i - arena_start_idx;
+                        buf.push_str(&format!("\x1b[{};{}H{}", r1, col0, bv));
+                        if vs_w > 0 && ar >= vs_top && ar < vs_top + vs_rows.len() {
+                            buf.push_str(&format!("\x1b[{};{}H{}", r1, vs_col, vs_rows[ar].truecolor(gold.0, gold.1, gold.2).bold()));
+                        }
+                        buf.push_str(&format!("\x1b[{};{}H{}", r1, mid_col, bv));
+                    } else {
+                        match row {
+                            PaneRow::Sep => {
+                                let s = format!("├{}┤", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2);
+                                buf.push_str(&format!("\x1b[{};{}H{}", r1, col0, s));
+                            }
+                            PaneRow::Text(l) => {
+                                buf.push_str(&format!("\x1b[{};{}H{} {} {}", r1, col0, bv, l, bv));
+                            }
+                        }
+                    }
+                }
+                let bot = format!("╰{}╯", "─".repeat(left_in)).truecolor(gold.0, gold.1, gold.2);
+                buf.push_str(&format!("\x1b[{};{}H{}", 2 + left_rows.len(), col0, bot));
+            }
+            ui_dirty = false;
+        }
+
+        if use_gfx {
+            let (is_kitty, _) = gfx_proto.unwrap();
+            let p1_slot_col = col0 + 2;
+            let p2_slot_col = col0 + 2 + cw.saturating_sub(slot_w_gfx);
+
+            if p1_dirty {
+                if p1_pose_changed && !full_clear {
+                    if is_kitty { buf.push_str("\x1b_Ga=d,d=i,i=78,q=2\x1b\\"); }
+                    let blanks = " ".repeat(slot_w_gfx);
+                    for ar in 0..arena_h {
+                        buf.push_str(&format!("\x1b[{};{}H{}", arena_start_row + ar, p1_slot_col, blanks));
+                    }
+                }
+                if !hide1 && !gfx1_frames.is_empty() {
+                    let base_x = p1_slot_col + slot_w_gfx.saturating_sub(uc1) / 2;
+                    let p1_x = (base_x + sh1).min(p1_slot_col + slot_w_gfx.saturating_sub(uc1));
+                    let p1_y = arena_start_row + arena_h.saturating_sub(ur1);
+                    let (payload, _) = &gfx1_frames[f1_idx % gfx1_frames.len()];
+                    buf.push_str(&format!("\x1b[{};{}H{}", p1_y, p1_x, payload));
+                }
+                p1_dirty = false;
+            }
+            if p2_dirty {
+                if p2_pose_changed && !full_clear {
+                    if is_kitty { buf.push_str("\x1b_Ga=d,d=i,i=79,q=2\x1b\\"); }
+                    let blanks = " ".repeat(slot_w_gfx);
+                    for ar in 0..arena_h {
+                        buf.push_str(&format!("\x1b[{};{}H{}", arena_start_row + ar, p2_slot_col, blanks));
+                    }
+                }
+                if !hide2 && !gfx2_frames.is_empty() {
+                    let base_x = p2_slot_col + slot_w_gfx.saturating_sub(uc2) / 2;
+                    let p2_x = base_x.saturating_sub(sh2).max(p2_slot_col);
+                    let p2_y = arena_start_row + arena_h.saturating_sub(ur2);
+                    let (payload, _) = &gfx2_frames[f2_idx % gfx2_frames.len()];
+                    buf.push_str(&format!("\x1b[{};{}H{}", p2_y, p2_x, payload));
+                }
+                p2_dirty = false;
+            }
+        } else {
+            p1_dirty = false;
+            p2_dirty = false;
+        }
+
+        full_clear = false;
+        buf.push_str("\x1b[?2026l");
         let _ = out.write_all(buf.as_bytes());
         let _ = out.flush();
     }
