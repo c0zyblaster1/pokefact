@@ -895,20 +895,136 @@ fn build_evolution_data(chain: &Value, fallback: &str) -> (String, Vec<String>) 
     (flat.clone(), vec![flat])
 }
 
+fn strip_file_links(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &s[i..];
+        let is_file = rest.get(..7).map(|p| p.eq_ignore_ascii_case("[[file:")).unwrap_or(false)
+            || rest.get(..8).map(|p| p.eq_ignore_ascii_case("[[image:")).unwrap_or(false);
+        if is_file {
+            let mut depth = 0i32;
+            while i < bytes.len() {
+                if s[i..].starts_with("[[") {
+                    depth += 1;
+                    i += 2;
+                } else if s[i..].starts_with("]]") {
+                    depth -= 1;
+                    i += 2;
+                    if depth <= 0 { break; }
+                } else if let Some(ch) = s[i..].chars().next() {
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn expand_template(inner: &str) -> String {
+    let parts: Vec<&str> = inner.split('|').map(|p| p.trim()).collect();
+    if parts.is_empty() { return String::new(); }
+    let name_raw = parts[0];
+    let name = name_raw.to_lowercase();
+    let pos: Vec<&str> = parts[1..].iter().copied().filter(|p| !p.contains('=') && !p.is_empty()).collect();
+    let disp_or_first = || -> String {
+        if pos.len() >= 2 && pos[1].len() > 1 { pos[1].to_string() }
+        else { pos.first().copied().unwrap_or("").to_string() }
+    };
+
+    match name.as_str() {
+        "gen" => pos.first().map(|g| format!("Generation {}", g)).unwrap_or_default(),
+        "type" => pos.first().map(|t| format!("{}-type", t)).unwrap_or_default(),
+        "2t" => if pos.len() >= 2 { format!("{}/{}", pos[0], pos[1]) } else { pos.first().copied().unwrap_or("").to_string() },
+        "game" => {
+            if pos.get(1).map(|s| s.eq_ignore_ascii_case("s")).unwrap_or(false) {
+                format!("{} games", pos[0])
+            } else {
+                disp_or_first()
+            }
+        }
+        "v" => if pos.len() >= 2 { format!("{} and {}", pos[0], pos[1]) } else { pos.first().copied().unwrap_or("").to_string() },
+        "p" | "m" | "a" | "t" | "type2" | "egg" | "status" | "cat" | "stat" | "move" | "ability"
+        | "i" | "item" | "rf" | "form" | "so" | "series" | "wp" | "an" | "obp" | "adv" | "tcg" | "v2" | "g" | "pkmn2" => disp_or_first(),
+        "tt" => pos.first().copied().unwrap_or("").to_string(),
+        "dl" => pos.get(2).or(pos.get(1)).or(pos.first()).copied().unwrap_or("").to_string(),
+        "pkmn" => pos.first().map(|w| format!("Pokémon {}", w)).unwrap_or_else(|| "Pokémon".to_string()),
+        "ap" => pos.first().map(|p| format!("Ash's {}", p)).unwrap_or_default(),
+        "tp" => if pos.len() >= 2 { format!("{}'s {}", pos[0], pos[1]) } else { pos.first().copied().unwrap_or("").to_string() },
+        "color2" | "color" => pos.get(2).or(pos.get(1)).copied().unwrap_or("").to_string(),
+        "ja" | "j" => pos.get(1).or(pos.first()).copied().unwrap_or("").to_string(),
+        "ndash" => "-".to_string(),
+        "mdash" => "—".to_string(),
+        "ash" | "goh" | "misty" | "brock" | "may" | "max" | "dawn" | "iris" | "cilan" | "serena"
+        | "clemont" | "bonnie" | "lillie" | "kiawe" | "lana" | "mallow" | "sophocles" | "chloe"
+        | "liko" | "roy" | "dot" | "friede" | "gary" | "paul" | "alain" | "leon" | "cynthia"
+        | "lance" | "steven" | "red" | "blue" | "green" | "yellow" | "gold" | "silver" | "crystal"
+        | "ruby" | "sapphire" | "emerald" | "diamond" | "pearl" | "platinum" | "jessie" | "james"
+        | "giovanni" | "oak" => name_raw.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn is_clean_fact(text: &str) -> bool {
+    if text.len() < 38 { return false; }
+    let low = text.to_lowercase();
+    for bad in [
+        "|", "{", "}", "[", "]", "<", ">",
+        ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
+        "http://", "https://", "file:", "image:", "category:",
+        "refer to game data", "pokédex entries", "pokedex entries",
+        "main article", "see below", "see above", "pictured",
+        " 's", " ,", " .", " ;", " :", "()", "( )",
+        "to ,", "of ,", "in ,", "from ,", "the ,", "prior to ,",
+    ] {
+        if low.contains(bad) { return false; }
+    }
+    let first_ok = text.chars().next().map(|c| c.is_uppercase() || c == '"' || c == '\'').unwrap_or(false);
+    let last_ok = text.chars().last().map(|c| matches!(c, '.' | '!' | '?' | '"' | ')' | '\'')).unwrap_or(false);
+    first_ok && last_ok
+}
+
 fn clean_wikitext(raw: &str) -> String {
     let re_ref_pair = Regex::new(r"(?s)<ref[^>]*>.*?</ref>").unwrap();
     let re_ref_single = Regex::new(r"<ref[^>]*/>").unwrap();
     let re_comment = Regex::new(r"(?s)<!--.*?-->").unwrap();
-    let re_file = Regex::new(r"\[\[(?:File|Image):[^\]]+\]\]").unwrap();
-    let re_inline = Regex::new(r"\{\{(?:p|m|t|a|type|egg|status|cat|wp|pkmn|v2|game|an|obp|tt)\|([^|\}]+)(?:\|[^\}\{]*)?\}\}").unwrap();
-    let re_any = Regex::new(r"\{\{[^{}]*\}\}").unwrap();
+    let re_tpl = Regex::new(r"\{\{([^{}]*)\}\}").unwrap();
     let re_pipe = Regex::new(r"\[\[[^|\]]+\|([^\]]+)\]\]").unwrap();
     let re_plain = Regex::new(r"\[\[([^\]]+)\]\]").unwrap();
     let re_html = Regex::new(r"<[^>]+>").unwrap();
-    let mut s = re_file.replace_all(&re_comment.replace_all(&re_ref_single.replace_all(&re_ref_pair.replace_all(raw, ""), ""), ""), "").to_string();
-    for _ in 0..3 { s = re_any.replace_all(&re_inline.replace_all(&s, "$1"), "").to_string(); }
-    s = re_html.replace_all(&re_plain.replace_all(&re_pipe.replace_all(&s, "$1"), "$1"), "").to_string();
-    s.replace("'''", "").replace("''", "").replace("&rarr;", "->").replace("&mdash;", "—").replace("&ndash;", "-").replace("&nbsp;", " ").replace("&amp;", "&").split_whitespace().collect::<Vec<_>>().join(" ")
+
+    let s = re_comment.replace_all(raw, "");
+    let s = re_ref_pair.replace_all(&s, "");
+    let s = re_ref_single.replace_all(&s, "");
+    let mut s = strip_file_links(&s);
+    for _ in 0..5 {
+        let next = re_tpl.replace_all(&s, |caps: &regex::Captures| expand_template(&caps[1])).to_string();
+        if next == s { break; }
+        s = next;
+    }
+    s = re_pipe.replace_all(&s, "$1").to_string();
+    s = re_plain.replace_all(&s, "$1").to_string();
+    s = re_html.replace_all(&s, "").to_string();
+    s.replace("'''", "")
+        .replace("''", "")
+        .replace("&rarr;", "->")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "-")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 struct BulbapediaData { anime_moves: Vec<String>, manga_moves: Vec<String>, trivia_and_lore: Vec<String>, anime_manga_lore: Vec<String> }
@@ -921,26 +1037,67 @@ fn fetch_bulbapedia(pokemon_name: &str) -> BulbapediaData {
     let Some(json) = http_get_json(&url) else { return BulbapediaData { anime_moves: vec![], manga_moves: vec![], trivia_and_lore: vec![], anime_manga_lore: vec![] }; };
 
     let re_move = Regex::new(r"\{\{m\|([^|\}]+)").unwrap();
-    let (mut sec, mut in_table) = (String::new(), false);
+    let (mut sec, mut in_table, mut in_gallery, mut tpl_depth) = (String::new(), false, false, 0i32);
     for raw_line in json["parse"]["wikitext"]["*"].as_str().unwrap_or("").lines() {
         let t = raw_line.trim();
+        let tl = t.to_lowercase();
+        if tl.contains("<gallery") { in_gallery = true; }
+        if in_gallery {
+            if tl.contains("</gallery>") { in_gallery = false; }
+            continue;
+        }
         if t.starts_with("{|") { in_table = true; continue; }
         if t.starts_with("|}") { in_table = false; continue; }
         if in_table { continue; }
-        if t.starts_with("==") && t.ends_with("==") { sec = t.trim_matches('=').trim().to_lowercase(); continue; }
-        let (is_a, is_m, is_l) = (sec.contains("animation") || sec.contains("anime"), sec.contains("manga"), matches!(sec.as_str(), "biology" | "trivia" | "origin" | "name origin"));
+        if t.starts_with("==") && t.ends_with("==") {
+            sec = t.trim_matches('=').trim().to_lowercase();
+            tpl_depth = 0;
+            continue;
+        }
+        let (is_a, is_m, is_l) = (
+            sec.contains("animation") || sec.contains("anime"),
+            sec.contains("manga"),
+            matches!(sec.as_str(), "biology" | "trivia" | "origin" | "name origin"),
+        );
         if is_a { for cap in re_move.captures_iter(t) { if cap[1].trim().len() > 1 { anime_moves.insert(cap[1].trim().into()); } } }
         else if is_m { for cap in re_move.captures_iter(t) { if cap[1].trim().len() > 1 { manga_moves.insert(cap[1].trim().into()); } } }
-        if t.is_empty() || t.starts_with('|') || t.starts_with('!') || t.starts_with("[[File:") || t.starts_with("[[Image:") || t.starts_with("{{") || t.contains("style=") || t.contains("px|") || t.contains("thumb|") { continue; }
+
+        let opens = t.matches("{{").count() as i32;
+        let closes = t.matches("}}").count() as i32;
+        if tpl_depth > 0 {
+            tpl_depth = (tpl_depth + opens - closes).max(0);
+            continue;
+        }
+        if t.starts_with("{{") && opens > closes {
+            tpl_depth = opens - closes;
+            continue;
+        }
+        if t.is_empty()
+            || t.starts_with('|')
+            || t.starts_with('!')
+            || t.starts_with(';')
+            || t.starts_with(':')
+            || t.starts_with("----")
+            || ((tl.starts_with("[[file:") || tl.starts_with("[[image:")) && t.ends_with("]]"))
+            || (t.starts_with("{{") && t.ends_with("}}"))
+            || tl.contains(".png|")
+            || tl.contains(".jpg|")
+            || tl.contains(".jpeg|")
+            || tl.contains(".gif|")
+            || tl.contains("style=")
+            || tl.contains("px|")
+            || tl.contains("thumb|")
+        { continue; }
+
         if is_l && (t.starts_with('*') || t.len() > 45) {
             let cleaned = clean_wikitext(t.trim_start_matches('*').trim());
-            if cleaned.len() > 35 && !cleaned.contains("refer to Game data") && !cleaned.contains("Pokédex entries") && !cleaned.starts_with("Main article") {
+            if is_clean_fact(&cleaned) {
                 let tag = match sec.as_str() { "biology" => "Biology", "trivia" => "Trivia", "origin" | "name origin" => "Origin", _ => "Lore" };
                 trivia_and_lore.push(format!("[{}] {}", tag, cleaned));
             }
         } else if (is_a || is_m) && t.len() > 50 && anime_manga_lore.len() < 8 {
             let cleaned = clean_wikitext(t.trim_start_matches('*').trim());
-            if cleaned.len() > 35 && !cleaned.starts_with("Main article") {
+            if is_clean_fact(&cleaned) {
                 anime_manga_lore.push(format!("[{}] {}", if is_a { "Anime" } else { "Manga" }, cleaned));
             }
         }
