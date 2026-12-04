@@ -27,11 +27,6 @@ pub type Rgb = (u8, u8, u8);
 #[derive(Clone, Copy)]
 pub struct Theme { pub primary: Rgb, pub secondary: Rgb }
 
-#[allow(dead_code)]
-pub fn run_top_pager(lines: &[String], _title: &str, _accent: Rgb) {
-    for l in lines { println!("{}", l); }
-}
-
 pub fn type_rgb(t: &str) -> Rgb {
     match t.to_lowercase().as_str() {
         "normal" => (180,180,155), "fire" => (255,105,50), "water" => (70,155,255),
@@ -94,7 +89,7 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
 }
 
 fn title_case_slug(s: &str) -> String {
-    s.split(['-', '_'])
+    s.split(['-', '_', ' '])
         .filter(|w| !w.is_empty())
         .map(|w| w.capitalize())
         .collect::<Vec<_>>()
@@ -404,56 +399,77 @@ pub fn type_matchups(types: &[String]) -> (Vec<String>, Vec<String>, Vec<String>
     (x4, x2, h, q, imm)
 }
 
-fn ability_defensive_effect(ability_raw: &str) -> Option<(&'static str, &'static [(&'static str, f32)], &'static str)> {
-    let ab = ability_raw.replace(" (Hidden)", "").trim().to_lowercase();
-    match ab.as_str() {
-        "levitate" => Some(("Levitate", &[("Ground", 0.0)], "Levitate (0x Ground)")),
-        "earth eater" => Some(("Earth Eater", &[("Ground", 0.0)], "Earth Eater (0x Ground)")),
-        "flash fire" => Some(("Flash Fire", &[("Fire", 0.0)], "Flash Fire (0x Fire)")),
-        "well-baked body" => Some(("Well-Baked Body", &[("Fire", 0.0)], "Well-Baked Body (0x Fire)")),
-        "water absorb" => Some(("Water Absorb", &[("Water", 0.0)], "Water Absorb (0x Water)")),
-        "storm drain" => Some(("Storm Drain", &[("Water", 0.0)], "Storm Drain (0x Water)")),
-        "dry skin" => Some(("Dry Skin", &[("Water", 0.0), ("Fire", 1.25)], "Dry Skin (0x Water, 1.25x Fire)")),
-        "volt absorb" => Some(("Volt Absorb", &[("Electric", 0.0)], "Volt Absorb (0x Electric)")),
-        "lightning rod" => Some(("Lightning Rod", &[("Electric", 0.0)], "Lightning Rod (0x Electric)")),
-        "motor drive" => Some(("Motor Drive", &[("Electric", 0.0)], "Motor Drive (0x Electric)")),
-        "sap sipper" => Some(("Sap Sipper", &[("Grass", 0.0)], "Sap Sipper (0x Grass)")),
-        "thick fat" => Some(("Thick Fat", &[("Fire", 0.5), ("Ice", 0.5)], "Thick Fat (0.5x Fire/Ice)")),
-        "heatproof" => Some(("Heatproof", &[("Fire", 0.5)], "Heatproof (0.5x Fire)")),
-        "water bubble" => Some(("Water Bubble", &[("Fire", 0.5)], "Water Bubble (0.5x Fire)")),
-        "purifying salt" => Some(("Purifying Salt", &[("Ghost", 0.5)], "Purifying Salt (0.5x Ghost)")),
-        "fluffy" => Some(("Fluffy", &[("Fire", 2.0)], "Fluffy (2x Fire, 0.5x Contact)")),
-        "wonder guard" => Some(("Wonder Guard", &[], "Wonder Guard (Only Super-Effective Hits)")),
+fn ability_defensive_note(ab_clean: &str) -> Option<&'static str> {
+    match ab_clean.to_lowercase().as_str() {
+        "levitate" => Some("Levitate -> 0x Ground"),
+        "earth eater" => Some("Earth Eater -> 0x Ground (heals)"),
+        "wonder guard" => Some("Wonder Guard -> immune to non-super-effective hits"),
+        "flash fire" => Some("Flash Fire -> 0x Fire"),
+        "well-baked body" => Some("Well-Baked Body -> 0x Fire"),
+        "water absorb" => Some("Water Absorb -> 0x Water (heals)"),
+        "storm drain" => Some("Storm Drain -> 0x Water"),
+        "dry skin" => Some("Dry Skin -> 0x Water, 1.25x Fire"),
+        "volt absorb" => Some("Volt Absorb -> 0x Electric (heals)"),
+        "lightning rod" => Some("Lightning Rod -> 0x Electric"),
+        "motor drive" => Some("Motor Drive -> 0x Electric"),
+        "sap sipper" => Some("Sap Sipper -> 0x Grass"),
+        "thick fat" => Some("Thick Fat -> 0.5x Fire & Ice"),
+        "heatproof" => Some("Heatproof -> 0.5x Fire"),
+        "water bubble" => Some("Water Bubble -> 0.5x Fire"),
+        "purifying salt" => Some("Purifying Salt -> 0.5x Ghost"),
+        "fluffy" => Some("Fluffy -> 2x Fire"),
+        "filter" | "solid rock" | "prism armor" => Some("Reduces super-effective hits by 25%"),
         _ => None,
     }
 }
 
-fn type_matchups_with_abilities(
-    types: &[String],
-    abilities: &[String],
-) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+fn effective_type_matchups(types: &[String], abilities: &[String]) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
     let all = ["Normal","Fire","Water","Electric","Grass","Ice","Fighting","Poison","Ground","Flying","Psychic","Bug","Rock","Ghost","Dragon","Dark","Steel","Fairy"];
     let mut mults = defensive_multipliers(types);
-    let mut abil_notes: Vec<String> = Vec::new();
+    let mut ab_notes: Vec<String> = Vec::new();
 
     if abilities.len() == 1 {
-        if let Some((ab_name, mods, note)) = ability_defensive_effect(&abilities[0]) {
-            if ab_name == "Wonder Guard" {
+        let ab_clean = abilities[0].replace(" (Hidden)", "");
+        let ab_low = ab_clean.to_lowercase();
+        match ab_low.as_str() {
+            "levitate" | "earth eater" => { mults.insert("Ground", 0.0); }
+            "flash fire" | "well-baked body" => { mults.insert("Fire", 0.0); }
+            "water absorb" | "storm drain" => { mults.insert("Water", 0.0); }
+            "dry skin" => {
+                mults.insert("Water", 0.0);
+                if let Some(v) = mults.get_mut("Fire") { *v *= 1.25; }
+            }
+            "volt absorb" | "lightning rod" | "motor drive" => { mults.insert("Electric", 0.0); }
+            "sap sipper" => { mults.insert("Grass", 0.0); }
+            "thick fat" => {
+                if let Some(v) = mults.get_mut("Fire") { *v *= 0.5; }
+                if let Some(v) = mults.get_mut("Ice") { *v *= 0.5; }
+            }
+            "heatproof" | "water bubble" => {
+                if let Some(v) = mults.get_mut("Fire") { *v *= 0.5; }
+            }
+            "purifying salt" => {
+                if let Some(v) = mults.get_mut("Ghost") { *v *= 0.5; }
+            }
+            "fluffy" => {
+                if let Some(v) = mults.get_mut("Fire") { *v *= 2.0; }
+            }
+            "wonder guard" => {
                 for &t in &all {
                     if mults[t] < 1.9 { mults.insert(t, 0.0); }
                 }
-            } else {
-                for &(t, factor) in mods {
-                    if let Some(m) = mults.get_mut(t) { *m *= factor; }
-                }
             }
-            abil_notes.push(format!("Applied: {}", note));
+            _ => {}
+        }
+        if let Some(note) = ability_defensive_note(&ab_clean) {
+            ab_notes.push(format!("{} (applied)", note));
         }
     } else {
-        for ab in abilities {
-            if let Some((_, _, note)) = ability_defensive_effect(ab) {
-                let tag = if ab.contains("(Hidden)") { format!("{} [Hidden]", note) } else { note.to_string() };
-                if !abil_notes.contains(&tag) { abil_notes.push(tag); }
+        for raw_ab in abilities {
+            let clean = raw_ab.replace(" (Hidden)", "");
+            if let Some(note) = ability_defensive_note(&clean) {
+                let s = if raw_ab.contains("(Hidden)") { format!("{} [Hidden]", note) } else { note.to_string() };
+                if !ab_notes.contains(&s) { ab_notes.push(s); }
             }
         }
     }
@@ -467,7 +483,7 @@ fn type_matchups_with_abilities(
         else if m <= 0.26 { q.push(t.into()); }
         else if m <= 0.51 { h.push(t.into()); }
     }
-    (x4, x2, h, q, imm, abil_notes)
+    (x4, x2, h, q, imm, ab_notes)
 }
 
 pub fn signature_move_for_type(t: &str, physical: bool) -> &'static str {
@@ -531,61 +547,80 @@ fn stat_tier_tag(val: i32) -> (&'static str, Rgb) {
 
 fn version_group_rank(vg: &str) -> u32 {
     match vg {
-        "red-blue" => 1, "yellow" => 2,
-        "gold-silver" => 3, "crystal" => 4,
-        "ruby-sapphire" => 5, "emerald" => 6, "firered-leafgreen" => 7,
-        "diamond-pearl" => 8, "platinum" => 9, "heartgold-soulsilver" => 10,
-        "black-white" => 11, "black-2-white-2" => 12,
-        "x-y" => 13, "omega-ruby-alpha-sapphire" => 14,
-        "sun-moon" => 15, "ultra-sun-ultra-moon" => 16, "lets-go-pikachu-lets-go-eevee" => 17,
-        "sword-shield" => 18, "the-isle-of-armor" => 19, "the-crown-tundra" => 20,
-        "brilliant-diamond-and-shining-pearl" => 21, "legends-arceus" => 22,
-        "scarlet-violet" => 23, "the-teal-mask" => 24, "the-indigo-disk" => 25,
-        "legends-za" => 26,
-        _ => 10,
+        "legends-za" => 28,
+        "the-indigo-disk" => 27,
+        "the-teal-mask" => 26,
+        "scarlet-violet" => 25,
+        "legends-arceus" => 24,
+        "brilliant-diamond-and-shining-pearl" => 23,
+        "the-crown-tundra" => 22,
+        "the-isle-of-armor" => 21,
+        "sword-shield" => 20,
+        "lets-go-pikachu-lets-go-eevee" => 19,
+        "ultra-sun-ultra-moon" => 18,
+        "sun-moon" => 17,
+        "omega-ruby-alpha-sapphire" => 16,
+        "x-y" => 15,
+        "black-2-white-2" => 14,
+        "black-white" => 13,
+        "heartgold-soulsilver" => 12,
+        "platinum" => 11,
+        "diamond-pearl" => 10,
+        "emerald" => 9,
+        "firered-leafgreen" => 8,
+        "ruby-sapphire" => 7,
+        "crystal" => 6,
+        "gold-silver" => 5,
+        "yellow" => 4,
+        "red-blue" => 3,
+        _ => 1,
     }
 }
 
 fn format_evo_trigger(details: &Value) -> String {
-    let Some(d) = details.as_array().and_then(|a| a.first()) else { return String::new(); };
-    let mut parts = Vec::new();
-    if let Some(lvl) = d["min_level"].as_i64() { parts.push(format!("Lv. {}", lvl)); }
-    if let Some(item) = d["item"]["name"].as_str() { parts.push(title_case_slug(item)); }
-    if let Some(held) = d["held_item"]["name"].as_str() { parts.push(format!("Hold {}", title_case_slug(held))); }
-    if let Some(hap) = d["min_happiness"].as_i64() { parts.push(format!("Friendship {}", hap)); }
-    if let Some(aff) = d["min_affection"].as_i64() { parts.push(format!("Affection {}", aff)); }
-    if let Some(bt) = d["min_beauty"].as_i64() { parts.push(format!("Beauty {}", bt)); }
-    if let Some(tod) = d["time_of_day"].as_str().filter(|s| !s.is_empty()) { parts.push(title_case_slug(tod)); }
-    if let Some(km) = d["known_move"]["name"].as_str() { parts.push(format!("Know {}", title_case_slug(km))); }
-    if let Some(mt) = d["known_move_type"]["name"].as_str() { parts.push(format!("{} Move", title_case_slug(mt))); }
-    if let Some(loc) = d["location"]["name"].as_str() { parts.push(format!("At {}", title_case_slug(loc))); }
-    if let Some(g) = d["gender"].as_i64() {
-        parts.push(if g == 1 { "Female".into() } else { "Male".into() });
-    }
-    if d["needs_overworld_rain"].as_bool().unwrap_or(false) { parts.push("In Rain".into()); }
-    if d["turn_upside_down"].as_bool().unwrap_or(false) { parts.push("Upside Down".into()); }
-    if let Some(ps) = d["party_species"]["name"].as_str() { parts.push(format!("With {} in Party", title_case_slug(ps))); }
-    if let Some(pt) = d["party_type"]["name"].as_str() { parts.push(format!("With {}-type in Party", title_case_slug(pt))); }
-    if let Some(ts) = d["trade_species"]["name"].as_str() { parts.push(format!("Trade for {}", title_case_slug(ts))); }
-    if let Some(rel) = d["relative_physical_stats"].as_i64() {
-        parts.push(match rel { 1 => "Atk > Def", -1 => "Atk < Def", _ => "Atk = Def" }.into());
-    }
-    if let Some(tr) = d["trigger"]["name"].as_str() {
-        match tr {
-            "trade" => if !parts.iter().any(|p| p.starts_with("Trade")) { parts.push("Trade".into()); }
-            "shed" => parts.push("Empty Slot + Poke Ball".into()),
-            "spin" => parts.push("Spin".into()),
-            "tower-of-darkness" => parts.push("Tower of Darkness".into()),
-            "tower-of-waters" => parts.push("Tower of Waters".into()),
-            "three-critical-hits" => parts.push("3 Crits in 1 Battle".into()),
-            "take-damage" => parts.push("Take Damage & Travel".into()),
-            "agile-style-move" => parts.push("Agile Style Move".into()),
-            "strong-style-move" => parts.push("Strong Style Move".into()),
-            "recoil-damage" => parts.push("294 Recoil Damage".into()),
+    let Some(arr) = details.as_array() else { return String::new(); };
+    if arr.is_empty() { return String::new(); }
+    let mut options = Vec::new();
+    for d in arr {
+        let mut parts = Vec::new();
+        if let Some(lvl) = d["min_level"].as_i64() { parts.push(format!("Lv. {}", lvl)); }
+        if let Some(item) = d["item"]["name"].as_str() { parts.push(title_case_slug(item)); }
+        if let Some(held) = d["held_item"]["name"].as_str() { parts.push(format!("Hold {}", title_case_slug(held))); }
+        if let Some(hap) = d["min_happiness"].as_i64() { parts.push(format!("Friendship {}", hap)); }
+        if let Some(aff) = d["min_affection"].as_i64() { parts.push(format!("Affection {}", aff)); }
+        if let Some(bea) = d["min_beauty"].as_i64() { parts.push(format!("Beauty {}", bea)); }
+        if let Some(mv) = d["known_move"]["name"].as_str() { parts.push(format!("Know {}", title_case_slug(mv))); }
+        if let Some(mt) = d["known_move_type"]["name"].as_str() { parts.push(format!("{} Move", title_case_slug(mt))); }
+        if let Some(loc) = d["location"]["name"].as_str() { parts.push(format!("At {}", title_case_slug(loc))); }
+        if let Some(ps) = d["party_species"]["name"].as_str() { parts.push(format!("With {} in Party", title_case_slug(ps))); }
+        if let Some(pt) = d["party_type"]["name"].as_str() { parts.push(format!("With {} Type in Party", title_case_slug(pt))); }
+        if let Some(ts) = d["trade_species"]["name"].as_str() { parts.push(format!("Trade for {}", title_case_slug(ts))); }
+        if let Some(g) = d["gender"].as_i64() {
+            if g == 1 { parts.push("Female".into()); }
+            else if g == 2 { parts.push("Male".into()); }
+        }
+        if let Some(rps) = d["relative_physical_stats"].as_i64() {
+            match rps {
+                1 => parts.push("Atk > Def".into()),
+                -1 => parts.push("Atk < Def".into()),
+                0 => parts.push("Atk = Def".into()),
+                _ => {}
+            }
+        }
+        if d["needs_overworld_rain"].as_bool().unwrap_or(false) { parts.push("During Rain".into()); }
+        if d["turn_upside_down"].as_bool().unwrap_or(false) { parts.push("Hold Console Upside-Down".into()); }
+        if let Some(tod) = d["time_of_day"].as_str().filter(|s| !s.is_empty()) { parts.push(title_case_slug(tod)); }
+        match d["trigger"]["name"].as_str() {
+            Some("trade") if !parts.iter().any(|p| p.starts_with("Trade")) => parts.push("Trade".into()),
+            Some("shed") => parts.push("Empty Party Slot + Poke Ball".into()),
             _ => {}
         }
+        if !parts.is_empty() {
+            let opt = parts.join(" + ");
+            if !options.contains(&opt) { options.push(opt); }
+        }
     }
-    if parts.is_empty() { "Special".into() } else { parts.join(" + ") }
+    if options.is_empty() { "Special".into() } else { options.join(" / ") }
 }
 
 fn is_branching_chain(node: &Value) -> bool {
@@ -897,27 +932,31 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
     let genus = species_json["genera"].as_array().and_then(|a| a.iter().find(|g| g["language"]["name"].as_str() == Some("en"))).and_then(|g| g["genus"].as_str()).unwrap_or("Unknown Pokemon").to_string();
     let generation = species_json["generation"]["name"].as_str().unwrap_or("unknown").replace("generation-", "Gen ").to_uppercase();
     let capture_rate = species_json["capture_rate"].as_i64().unwrap_or(0);
-
     let category_tag = if species_json["is_mythical"].as_bool().unwrap_or(false) { "Mythical" }
         else if species_json["is_legendary"].as_bool().unwrap_or(false) { "Legendary" }
         else if species_json["is_baby"].as_bool().unwrap_or(false) { "Baby" }
         else { "" };
-
-    let gender_rate = species_json["gender_rate"].as_i64().unwrap_or(-1);
-    let gender_str = if gender_rate < 0 {
-        "Genderless".to_string()
-    } else {
-        let fem = (gender_rate as f32) * 12.5;
-        let mal = 100.0 - fem;
-        if gender_rate == 0 { "100% Male".to_string() }
-        else if gender_rate == 8 { "100% Female".to_string() }
-        else { format!("{:.1}% M / {:.1}% F", mal, fem) }
+    let gender_str = match species_json["gender_rate"].as_i64().unwrap_or(-1) {
+        -1 => "Genderless".to_string(),
+        0 => "100% Male".to_string(),
+        8 => "100% Female".to_string(),
+        r => format!("{:.1}% Male / {:.1}% Female", (8 - r) as f64 * 12.5, r as f64 * 12.5),
     };
-
-    let egg_groups: Vec<String> = species_json["egg_groups"].as_array().unwrap_or(&vec![])
-        .iter()
-        .filter_map(|g| g["name"].as_str().map(title_case_slug))
-        .collect();
+    let egg_groups: Vec<String> = species_json["egg_groups"].as_array().unwrap_or(&vec![]).iter().filter_map(|e| {
+        let raw = e["name"].as_str()?;
+        let label = match raw {
+            "no-eggs" => "Undiscovered".to_string(),
+            "water1" => "Water 1".to_string(),
+            "water2" => "Water 2".to_string(),
+            "water3" => "Water 3".to_string(),
+            "humanshape" => "Human-Like".to_string(),
+            "indeterminate" => "Amorphous".to_string(),
+            "ground" => "Field".to_string(),
+            "plant" => "Grass".to_string(),
+            other => title_case_slug(other),
+        };
+        Some(label)
+    }).collect();
 
     let varieties = species_json["varieties"].as_array()?;
     let default_var_url = varieties.iter().find(|v| v["is_default"].as_bool().unwrap_or(false))
@@ -951,28 +990,33 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
         Some(if a["is_hidden"].as_bool().unwrap_or(false) { format!("{} (Hidden)", n) } else { n })
     }).collect();
 
+    let mut stats: Vec<(String, i32)> = Vec::new();
     let mut ev_parts: Vec<String> = Vec::new();
-    let stats: Vec<(String, i32)> = pokemon_resp["stats"].as_array().unwrap_or(&vec![]).iter().filter_map(|s| {
-        let sn = match s["stat"]["name"].as_str()? {
-            "hp" => "HP".into(), "attack" => "Attack".into(), "defense" => "Defense".into(),
-            "special-attack" => "Sp. Atk".into(), "special-defense" => "Sp. Def".into(), "speed" => "Speed".into(),
-            other => title_case_slug(other),
-        };
-        let eff = s["effort"].as_i64().unwrap_or(0);
-        if eff > 0 { ev_parts.push(format!("+{} {}", eff, sn)); }
-        Some((sn, s["base_stat"].as_i64()? as i32))
-    }).collect();
+    for s in pokemon_resp["stats"].as_array().unwrap_or(&vec![]) {
+        if let (Some(raw_sn), Some(base)) = (s["stat"]["name"].as_str(), s["base_stat"].as_i64()) {
+            let sn = match raw_sn {
+                "hp" => "HP".into(), "attack" => "Attack".into(), "defense" => "Defense".into(),
+                "special-attack" => "Sp. Atk".into(), "special-defense" => "Sp. Def".into(), "speed" => "Speed".into(),
+                other => title_case_slug(other),
+            };
+            let effort = s["effort"].as_i64().unwrap_or(0);
+            if effort > 0 { ev_parts.push(format!("{} {}", effort, sn)); }
+            stats.push((sn, base as i32));
+        }
+    }
     let ev_yield = if ev_parts.is_empty() { "None".to_string() } else { ev_parts.join(", ") };
 
     let moves_src = base_moves_resp.as_ref().unwrap_or(&pokemon_resp);
-    let mut latest_vg_rank = 0u32;
+    let mut best_vg_rank = 0u32;
+    let mut best_vg_name = String::new();
     if let Some(moves_arr) = moves_src["moves"].as_array() {
         for m in moves_arr {
             if let Some(details) = m["version_group_details"].as_array() {
                 for d in details {
                     if d["move_learn_method"]["name"].as_str() == Some("level-up") {
                         if let Some(vg) = d["version_group"]["name"].as_str() {
-                            latest_vg_rank = latest_vg_rank.max(version_group_rank(vg));
+                            let rk = version_group_rank(vg);
+                            if rk > best_vg_rank { best_vg_rank = rk; best_vg_name = vg.to_string(); }
                         }
                     }
                 }
@@ -987,17 +1031,13 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
                 all_learnset.insert(m_slug.to_string());
                 let clean = title_case_slug(m_slug);
                 if let Some(details) = m["version_group_details"].as_array() {
-                    let mut best_lvl: Option<(u32, i64)> = None;
+                    let mut latest_lvl = None;
                     for d in details {
-                        match d["move_learn_method"]["name"].as_str() {
-                            Some("level-up") => {
-                                let rk = d["version_group"]["name"].as_str().map(version_group_rank).unwrap_or(0);
-                                if latest_vg_rank == 0 || rk == latest_vg_rank {
-                                    let lvl = d["level_learned_at"].as_i64().unwrap_or(0);
-                                    if best_lvl.map(|(br, _)| rk >= br).unwrap_or(true) {
-                                        best_lvl = Some((rk, lvl));
-                                    }
-                                }
+                        let method = d["move_learn_method"]["name"].as_str();
+                        let vg = d["version_group"]["name"].as_str().unwrap_or("");
+                        match method {
+                            Some("level-up") if best_vg_name.is_empty() || vg == best_vg_name => {
+                                latest_lvl = Some(d["level_learned_at"].as_i64().unwrap_or(0));
                             }
                             Some("machine") => { tm_moves.insert(clean.clone()); }
                             Some("tutor") => { tutor_moves.insert(clean.clone()); }
@@ -1005,7 +1045,7 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
                             _ => {}
                         }
                     }
-                    if let Some((_, lvl)) = best_lvl {
+                    if let Some(lvl) = latest_lvl {
                         if !level_moves.iter().any(|(_, n)| n == &clean) { level_moves.push((lvl, clean)); }
                     }
                 }
@@ -1013,6 +1053,7 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
         }
     }
     level_moves.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let learnset_vg = if best_vg_name.is_empty() { String::new() } else { title_case_slug(&best_vg_name) };
 
     let sprites = &pokemon_resp["sprites"];
     let normal_sprite = sprites["front_default"].as_str().unwrap_or("").to_string();
@@ -1038,10 +1079,8 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
     }
 
     let mut combined_lore = Vec::new();
-    for i in 0..pokedex_entries.len().max(bulba.trivia_and_lore.len()) {
-        if i < pokedex_entries.len() { combined_lore.push(format!("[Pokedex] {}", pokedex_entries[i])); }
-        if i < bulba.trivia_and_lore.len() { combined_lore.push(bulba.trivia_and_lore[i].clone()); }
-    }
+    for e in &pokedex_entries { combined_lore.push(e.clone()); }
+    for e in &bulba.trivia_and_lore { combined_lore.push(e.clone()); }
 
     let mut form_slugs: Vec<String> = varieties.iter().filter_map(|v| v["pokemon"]["name"].as_str().map(String::from)).collect();
     let mut forms_gallery: Vec<Value> = Vec::new();
@@ -1140,7 +1179,7 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
         "name": display_name, "genus": genus, "generation": generation, "category_tag": category_tag,
         "capture_rate": capture_rate, "gender": gender_str, "egg_groups": egg_groups, "ev_yield": ev_yield,
         "height": height, "weight": weight, "cry_url": cry_url, "types": types, "abilities": abilities, "stats": stats,
-        "level_moves": level_moves, "tm_moves": tm_moves.into_iter().collect::<Vec<_>>(),
+        "level_moves": level_moves, "learnset_vg": learnset_vg, "tm_moves": tm_moves.into_iter().collect::<Vec<_>>(),
         "tutor_moves": tutor_moves.into_iter().collect::<Vec<_>>(), "egg_moves": egg_moves.into_iter().collect::<Vec<_>>(),
         "all_learnset": all_learnset.into_iter().collect::<Vec<_>>(),
         "anime_moves": bulba.anime_moves, "manga_moves": bulba.manga_moves, "anime_manga_lore": bulba.anime_manga_lore,
@@ -1186,14 +1225,14 @@ fn render_dynamic_sprite(bytes: &[u8], max_w: u32, max_px_h: u32, max_upscale: f
     let (tw, th) = if cw <= max_w && ch <= max_px_h {
         let k = (max_w / cw.max(1)).min(max_px_h / ch.max(1)).max(1);
         let sc = (k as f32).min(max_upscale).max(1.0);
-        let w = ((cw as f32 * sc).round() as u32).clamp(4, max_w);
-        let raw_h = ((ch as f32 * sc).round() as u32).clamp(4, max_px_h);
-        (w, (((raw_h + 1) / 2) * 2).clamp(4, max_px_h))
+        let w = ((cw as f32 * sc).round() as u32).clamp(4, max_w.max(4));
+        let raw_h = ((ch as f32 * sc).round() as u32).clamp(4, max_px_h.max(4));
+        (w, (((raw_h + 1) / 2) * 2).clamp(4, max_px_h.max(4)))
     } else {
         let sc = (max_w.max(4) as f32 / cw.max(1) as f32).min(max_px_h.max(4) as f32 / ch.max(1) as f32);
-        let w = ((cw as f32 * sc).round() as u32).clamp(4, max_w);
-        let raw_h = ((ch as f32 * sc).round() as u32).clamp(4, max_px_h);
-        (w, (((raw_h + 1) / 2) * 2).clamp(4, max_px_h))
+        let w = ((cw as f32 * sc).round() as u32).clamp(4, max_w.max(4));
+        let raw_h = ((ch as f32 * sc).round() as u32).clamp(4, max_px_h.max(4));
+        (w, (((raw_h + 1) / 2) * 2).clamp(4, max_px_h.max(4)))
     };
     let resized = graphics::resize_hq(&img, tw, th);
     graphics::render_image_halfblock(&resized, false)
@@ -1251,10 +1290,10 @@ fn build_sprite_grid_lines(sprites: &[(String, usize, Vec<String>)], theme: Them
 }
 
 pub fn display_pokemon(data: &Value, is_wild_shiny: bool, max_facts: usize, play_audio: bool, hd_mode: bool) {
-    display_pokemon_full(data, false, is_wild_shiny, max_facts, play_audio, hd_mode);
+    display_pokemon_inner(data, false, is_wild_shiny, max_facts, play_audio, hd_mode);
 }
 
-fn display_pokemon_full(data: &Value, shiny_only: bool, is_wild_shiny: bool, max_facts: usize, play_audio: bool, hd_mode: bool) {
+fn display_pokemon_inner(data: &Value, shiny_only: bool, wild_shiny: bool, max_facts: usize, play_audio: bool, hd_mode: bool) {
     let name = data["name"].as_str().unwrap_or("UNKNOWN");
     let raw_slug = data["raw_slug"].as_str().unwrap_or(name);
     let id = data["id"].as_i64().unwrap_or(0);
@@ -1262,7 +1301,7 @@ fn display_pokemon_full(data: &Value, shiny_only: bool, is_wild_shiny: bool, max
     let types: Vec<String> = data["types"].as_array().unwrap_or(&vec![]).iter().filter_map(|t| t.as_str().map(String::from)).collect();
     let abilities: Vec<String> = data["abilities"].as_array().unwrap_or(&vec![]).iter().filter_map(|a| a.as_str().map(String::from)).collect();
     let stats: Vec<(String, i32)> = data["stats"].as_array().unwrap_or(&vec![]).iter().filter_map(|s| Some((s[0].as_str()?.to_string(), s[1].as_i64()? as i32))).collect();
-    let gold_theme = shiny_only || is_wild_shiny;
+    let gold_theme = shiny_only || wild_shiny;
     let theme = if gold_theme { Theme { primary: (255, 215, 70), secondary: (255, 120, 220) } } else { theme_for_types(&types) };
     let (tw, th) = term_dims();
     let box_inner = if tw >= 86 { tw.saturating_sub(6).clamp(76, 196) } else { tw.saturating_sub(4).clamp(30, 82) };
@@ -1304,33 +1343,27 @@ fn display_pokemon_full(data: &Value, shiny_only: bool, is_wild_shiny: bool, max
     }
     push_wrapped_box_row(&mut card_lines, &margin, "SIZE/CATCH", &format!("{}m / {}kg | Catch: {}/255", data["height"].as_f64().unwrap_or(0.0), data["weight"].as_f64().unwrap_or(0.0), data["capture_rate"].as_i64().unwrap_or(0)), theme.primary, (210, 215, 225), content_w, theme);
 
-    let gender = data["gender"].as_str().unwrap_or("");
-    let eggs: Vec<String> = data["egg_groups"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
-    let ev_yield = data["ev_yield"].as_str().unwrap_or("");
-    if !gender.is_empty() || !eggs.is_empty() {
-        let bio_line = format!(
-            "{} | Eggs: {} | EV: {}",
-            if gender.is_empty() { "Unknown" } else { gender },
-            if eggs.is_empty() { "Undiscovered".to_string() } else { eggs.join(", ") },
-            if ev_yield.is_empty() { "None" } else { ev_yield }
-        );
-        push_wrapped_box_row(&mut card_lines, &margin, "BREED/EV", &bio_line, theme.primary, (200, 210, 225), content_w, theme);
+    let gender_s = data["gender"].as_str().unwrap_or("");
+    let egg_s: String = data["egg_groups"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let ev_s = data["ev_yield"].as_str().unwrap_or("");
+    if !gender_s.is_empty() || !egg_s.is_empty() || !ev_s.is_empty() {
+        let mut bio_parts = Vec::new();
+        if !gender_s.is_empty() { bio_parts.push(gender_s.to_string()); }
+        if !egg_s.is_empty() { bio_parts.push(format!("Egg: {}", egg_s)); }
+        if !ev_s.is_empty() { bio_parts.push(format!("EV: {}", ev_s)); }
+        push_wrapped_box_row(&mut card_lines, &margin, "BREED/EV", &bio_parts.join(" | "), theme.primary, (195, 210, 230), content_w, theme);
     }
 
-    let (x4, x2, h, q, imm, abil_notes) = type_matchups_with_abilities(&types, &abilities);
+    let (x4, x2, h, q, imm, ab_notes) = effective_type_matchups(&types, &abilities);
     card_lines.push(format!("{}{}", margin, format!("├{}┤", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)));
     if !x4.is_empty() { push_wrapped_box_row(&mut card_lines, &margin, "4x WEAK", &x4.join(", "), (255, 70, 70), (255, 110, 110), content_w, theme); }
     if !x2.is_empty() { push_wrapped_box_row(&mut card_lines, &margin, "2x WEAK", &x2.join(", "), (255, 145, 80), (255, 180, 120), content_w, theme); }
-    if x4.is_empty() && x2.is_empty() {
-        push_wrapped_box_row(&mut card_lines, &margin, "WEAKNESS", "None (0 Weaknesses)", (95, 230, 130), (145, 235, 170), content_w, theme);
-    }
+    if x4.is_empty() && x2.is_empty() { push_wrapped_box_row(&mut card_lines, &margin, "WEAKNESS", "None (0 weaknesses)", (90, 235, 115), (145, 240, 175), content_w, theme); }
     if !imm.is_empty() { push_wrapped_box_row(&mut card_lines, &margin, "0x IMMUNE", &imm.join(", "), (120, 235, 255), (160, 245, 255), content_w, theme); }
     let mut resists: Vec<String> = q.into_iter().map(|r| format!("{} (0.25x)", r)).collect();
     resists.extend(h);
     if !resists.is_empty() { push_wrapped_box_row(&mut card_lines, &margin, "RESIST", &resists.join(", "), (95, 230, 130), (145, 235, 170), content_w, theme); }
-    if !abil_notes.is_empty() {
-        push_wrapped_box_row(&mut card_lines, &margin, "ABIL MOD", &abil_notes.join("; "), (255, 215, 70), (235, 220, 145), content_w, theme);
-    }
+    if !ab_notes.is_empty() { push_wrapped_box_row(&mut card_lines, &margin, "ABIL MOD", &ab_notes.join(" | "), (160, 215, 255), (195, 230, 255), content_w, theme); }
 
     card_lines.push(format!("{}{}", margin, format!("├{}┤", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)));
     let show_tag = content_w >= 34;
@@ -1352,15 +1385,21 @@ fn display_pokemon_full(data: &Value, shiny_only: bool, is_wild_shiny: bool, max
     let mut details_lines: Vec<String> = Vec::new();
     if let Some(moves) = data["level_moves"].as_array() {
         if !moves.is_empty() {
+            let vg_lbl = data["learnset_vg"].as_str().unwrap_or("");
+            let hdr = if vg_lbl.is_empty() {
+                format!("NATURAL LEVEL-UP ATTACKS ({})", moves.len())
+            } else {
+                format!("NATURAL LEVEL-UP ATTACKS ({} — {})", moves.len(), vg_lbl)
+            };
             details_lines.push(String::new());
-            details_lines.push(format!("{}{}", margin, format!("NATURAL LEVEL-UP ATTACKS ({})", moves.len()).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold()));
-            let cols = (box_inner / 25).clamp(1, 6);
+            details_lines.push(format!("{}{}", margin, hdr.truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold()));
+            let cols = (box_inner / 24).clamp(1, 6);
             for chunk in moves.chunks(cols) {
                 let mut row_s = margin.clone();
                 for (i, m) in chunk.iter().enumerate() {
-                    let lv = m[0].as_i64().unwrap_or(0);
-                    let lv_s = if lv == 0 { "EVO".to_string() } else { format!("L{:02}", lv) };
-                    row_s.push_str(&format!("{} {}", lv_s, pad_right(m[1].as_str().unwrap_or(""), 17)));
+                    let lvl = m[0].as_i64().unwrap_or(0);
+                    let lvl_s = if lvl == 0 { "EVO".to_string() } else { format!("L{:02}", lvl) };
+                    row_s.push_str(&format!("{} {}", lvl_s, pad_right(m[1].as_str().unwrap_or(""), 17)));
                     if i + 1 < chunk.len() { row_s.push_str(" │ "); }
                 }
                 details_lines.push(row_s.truecolor(220, 225, 235).to_string());
@@ -1389,6 +1428,7 @@ fn display_pokemon_full(data: &Value, shiny_only: bool, is_wild_shiny: bool, max
     }
 
     let dex_entries = extract("pokedex_entries");
+    let bulba_lore = extract("bulba_lore");
     if !dex_entries.is_empty() {
         details_lines.push(String::new());
         details_lines.push(format!("{}{}", margin, format!("OFFICIAL POKEDEX ENTRIES ({})", dex_entries.len().min(max_facts)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold()));
@@ -1399,8 +1439,6 @@ fn display_pokemon_full(data: &Value, shiny_only: bool, is_wild_shiny: bool, max
             }
         }
     }
-
-    let bulba_lore = extract("bulba_lore");
     if !bulba_lore.is_empty() {
         details_lines.push(String::new());
         details_lines.push(format!("{}{}", margin, format!("BIOLOGY, ORIGIN & TRIVIA ({})", bulba_lore.len().min(max_facts)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold()));
@@ -1414,98 +1452,92 @@ fn display_pokemon_full(data: &Value, shiny_only: bool, is_wild_shiny: bool, max
     details_lines.push(String::new());
 
     println!("\n{}", banner);
-    if is_wild_shiny {
-        println!("{}", center_str("★ WILD SHINY ENCOUNTER! (1/25 RARE ROLL) ★", tw).truecolor(255, 215, 70).bold());
+    if wild_shiny {
+        println!("{}", center_str("★ WILD SHINY ENCOUNTER! (1/25 CHANCE) ★", tw).truecolor(255, 215, 70).bold());
     }
     println!();
 
     let rendered_gfx = if hd_mode {
         graphics::render_hd_artwork(data, shiny_only, box_total)
+    } else if tw >= 60 {
+        graphics::render_pixel_gallery(data, shiny_only, wild_shiny, box_total)
     } else {
-        graphics::render_pixel_gallery(data, shiny_only, is_wild_shiny, box_total)
+        false
     };
 
-    if rendered_gfx {
-        for l in &card_lines { println!("{}", l); }
-        for l in &details_lines { println!("{}", l); }
-        if let Some(h) = audio_handle { let _ = h.join(); }
-        return;
-    }
+    if !rendered_gfx {
+        let mut jobs: Vec<(String, String)> = Vec::new();
+        let norm_u = if hd_mode {
+            data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("")
+        } else {
+            data["normal_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork"].as_str()).unwrap_or("")
+        };
+        let shiny_u = if hd_mode {
+            data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| data["shiny_sprite"].as_str()).unwrap_or("")
+        } else {
+            data["shiny_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork_shiny"].as_str()).unwrap_or("")
+        };
 
-    let mut jobs: Vec<(String, String)> = Vec::new();
-    let norm_u = if hd_mode {
-        data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("")
-    } else {
-        data["normal_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork"].as_str()).unwrap_or("")
-    };
-    let shiny_u = if hd_mode {
-        data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| data["shiny_sprite"].as_str()).unwrap_or("")
-    } else {
-        data["shiny_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork_shiny"].as_str()).unwrap_or("")
-    };
-
-    if shiny_only {
-        let u = if !shiny_u.is_empty() { shiny_u } else { norm_u };
-        if !u.is_empty() { jobs.push(("SHINY".to_string(), u.to_string())); }
-    } else {
-        if !norm_u.is_empty() { jobs.push(("NORMAL".to_string(), norm_u.to_string())); }
-        if !shiny_u.is_empty() && shiny_u != norm_u { jobs.push(("SHINY".to_string(), shiny_u.to_string())); }
-    }
-    if let Some(gal) = data["forms_gallery"].as_array() {
-        for item in gal {
-            let lbl = item["label"].as_str().unwrap_or("FORM");
-            let u = if shiny_only {
-                if hd_mode {
-                    item["hd_shiny"].as_str().filter(|s| !s.is_empty())
-                        .or_else(|| item["pixel_shiny"].as_str().filter(|s| !s.is_empty()))
-                        .or_else(|| item["hd"].as_str().filter(|s| !s.is_empty()))
-                        .or_else(|| item["pixel"].as_str()).unwrap_or("")
+        if shiny_only {
+            let u = if !shiny_u.is_empty() { shiny_u } else { norm_u };
+            if !u.is_empty() { jobs.push(("SHINY".to_string(), u.to_string())); }
+        } else {
+            if !norm_u.is_empty() { jobs.push(("NORMAL".to_string(), norm_u.to_string())); }
+            if !shiny_u.is_empty() && shiny_u != norm_u { jobs.push(("SHINY".to_string(), shiny_u.to_string())); }
+        }
+        if let Some(gal) = data["forms_gallery"].as_array() {
+            for item in gal {
+                let lbl = item["label"].as_str().unwrap_or("FORM");
+                let u = if shiny_only {
+                    if hd_mode {
+                        item["hd_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| item["pixel_shiny"].as_str()).or_else(|| item["hd"].as_str()).unwrap_or("")
+                    } else {
+                        item["pixel_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| item["hd_shiny"].as_str()).or_else(|| item["pixel"].as_str()).unwrap_or("")
+                    }
+                } else if hd_mode {
+                    item["hd"].as_str().filter(|s| !s.is_empty()).or_else(|| item["pixel"].as_str()).unwrap_or("")
                 } else {
-                    item["pixel_shiny"].as_str().filter(|s| !s.is_empty())
-                        .or_else(|| item["hd_shiny"].as_str().filter(|s| !s.is_empty()))
-                        .or_else(|| item["pixel"].as_str().filter(|s| !s.is_empty()))
-                        .or_else(|| item["hd"].as_str()).unwrap_or("")
+                    item["pixel"].as_str().filter(|s| !s.is_empty()).or_else(|| item["hd"].as_str()).unwrap_or("")
+                };
+                if !u.is_empty() {
+                    let tag = if shiny_only { format!("{} SHINY", lbl) } else { lbl.to_string() };
+                    jobs.push((tag, u.to_string()));
                 }
-            } else if hd_mode {
-                item["hd"].as_str().filter(|s| !s.is_empty()).or_else(|| item["pixel"].as_str()).unwrap_or("")
-            } else {
-                item["pixel"].as_str().filter(|s| !s.is_empty()).or_else(|| item["hd"].as_str()).unwrap_or("")
-            };
-            if !u.is_empty() {
-                let tag = if shiny_only { format!("{} SHINY", lbl) } else { lbl.to_string() };
-                jobs.push((tag, u.to_string()));
             }
+        }
+
+        let n = jobs.len().max(1);
+        let cols: usize = if tw < 64 || n == 1 { 1 }
+            else if n == 2 { 2 }
+            else if n == 3 { if tw >= 104 { 3 } else { 2 } }
+            else if tw >= 156 { 4 } else if tw >= 104 { 3 } else { 2 };
+        let gap: usize = if tw >= 120 { 6 } else { 4 };
+        let max_tile_w: u32 = ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols)
+            .clamp(24, if cols == 1 { 96 } else if cols == 2 { 86 } else if cols == 3 { 64 } else { 52 }) as u32;
+        let max_rows: usize = if th >= 52 { 34 } else if th >= 42 { 29 } else if th >= 32 { 24 } else if th >= 24 { 19 } else { 14 };
+        let max_px_h: u32 = (max_rows * 2) as u32;
+        let max_upscale: f32 = if tw >= 140 && th >= 34 { 3.0 } else if tw >= 96 && th >= 24 { 2.0 } else { 1.5 };
+
+        let mut sprites: Vec<(String, usize, Vec<String>)> = Vec::new();
+        for chunk in jobs.chunks(8) {
+            let batch: Vec<(String, usize, Vec<String>)> = thread::scope(|s| {
+                let hs: Vec<_> = chunk.iter().map(|(l, u)| {
+                    let (l, u) = (l.clone(), u.clone());
+                    s.spawn(move || fetch_bytes(&u).map(|b| {
+                        let (w, ln) = render_dynamic_sprite(&b, max_tile_w, max_px_h, max_upscale);
+                        (l, w, ln)
+                    }))
+                }).collect();
+                hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+            });
+            sprites.extend(batch);
+        }
+
+        for l in build_sprite_grid_lines(&sprites, theme, tw, box_total, cols, gap) {
+            println!("{}", l);
         }
     }
 
-    let n = jobs.len().max(1);
-    let cols: usize = if tw < 64 || n == 1 { 1 }
-        else if n == 2 { 2 }
-        else if n == 3 { if tw >= 104 { 3 } else { 2 } }
-        else if tw >= 156 { 4 } else if tw >= 104 { 3 } else { 2 };
-    let gap: usize = if tw >= 120 { 6 } else { 4 };
-    let max_tile_w: u32 = ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols)
-        .clamp(24, if cols == 1 { 96 } else if cols == 2 { 86 } else if cols == 3 { 64 } else { 52 }) as u32;
-    let max_rows: usize = if th >= 52 { 34 } else if th >= 42 { 29 } else if th >= 32 { 24 } else if th >= 24 { 19 } else { 14 };
-    let max_px_h: u32 = (max_rows * 2) as u32;
-    let max_upscale: f32 = if tw >= 140 && th >= 34 { 3.0 } else if tw >= 96 && th >= 24 { 2.0 } else { 1.5 };
-
-    let mut sprites: Vec<(String, usize, Vec<String>)> = Vec::new();
-    for chunk in jobs.chunks(8) {
-        let batch: Vec<(String, usize, Vec<String>)> = thread::scope(|s| {
-            let hs: Vec<_> = chunk.iter().map(|(l, u)| {
-                let (l, u) = (l.clone(), u.clone());
-                s.spawn(move || fetch_bytes(&u).map(|b| {
-                    let (w, ln) = render_dynamic_sprite(&b, max_tile_w, max_px_h, max_upscale);
-                    (l, w, ln)
-                }))
-            }).collect();
-            hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
-        });
-        sprites.extend(batch);
-    }
-
-    for l in build_sprite_grid_lines(&sprites, theme, tw, box_total, cols, gap) { println!("{}", l); }
     for l in &card_lines { println!("{}", l); }
     for l in &details_lines { println!("{}", l); }
     if let Some(h) = audio_handle { let _ = h.join(); }
@@ -1533,7 +1565,7 @@ fn print_help() {
     println!("    pokefact <name/form> | -p <form>    Lookup any Pokemon or Mega/Gmax/Regional form");
     println!("    pokefact -i <id>                    Lookup by National Dex # (1-1025)");
     println!("    pokefact --showcase [form]          Wallpaper & Lore desk showcase (-hd, --shiny, -a)");
-    println!("    Flags: -hd/--hd (HD Official Art)  -a (cry)  --animate (10s)  --infi (loop)  --shiny  --all  --export  -r");
+    println!("    Flags: -hd/--hd (HD Sixel/Kitty art)  -a (cry)  --animate (10s)  --infi (loop)  --shiny  --all  --export  -r");
     println!("    {}", "Ex: pokefact mewtwo  |  pokefact mewtwo -hd  |  pokefact --showcase mewtwo-mega-y -hd".dimmed());
     println!("\n  {}", "2. BATTLE TOWER, VS ANALYZER & PLAYABLE RPG BATTLES".yellow().bold());
     println!("    pokefact --tower [p1,p2,p3]         7-floor roguelike gauntlet + Endless Floor 8+");
@@ -1732,8 +1764,8 @@ fn main() {
     if do_animate {
         graphics::play_animated_sprite(&data, do_infi, shiny_mode);
     } else {
-        let is_wild_shiny = !shiny_mode && is_random && (rand_seed() % 25 == 0);
-        display_pokemon_full(&data, shiny_mode, is_wild_shiny, if show_all { 200 } else { 25 }, play_audio, hd_mode);
+        let wild_shiny = !shiny_mode && is_random && rand_seed() % 25 == 0;
+        display_pokemon_inner(&data, shiny_mode, wild_shiny, if show_all { 200 } else { 25 }, play_audio, hd_mode);
     }
 
     if do_export { graphics::export_pokemon_card(&data, export_dest.as_deref()); }
