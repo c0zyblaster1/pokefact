@@ -26,7 +26,8 @@ fn current_term_dims() -> (usize, usize) {
         .unwrap_or((80, 24))
 }
 
-fn detect_gfx_protocol() -> Option<(bool, bool)> {
+#[allow(dead_code)]
+pub fn detect_terminal_gfx() -> Option<(bool, bool)> {
     let term = env::var("TERM").unwrap_or_default().to_lowercase();
     let term_prog = env::var("TERM_PROGRAM").unwrap_or_default().to_lowercase();
     let is_kitty = env::var("KITTY_WINDOW_ID").is_ok() || env::var("WEZTERM_EXECUTABLE").is_ok()
@@ -36,7 +37,7 @@ fn detect_gfx_protocol() -> Option<(bool, bool)> {
     if is_kitty || is_sixel { Some((is_kitty, is_sixel)) } else { None }
 }
 
-fn crop_transparent(img: &DynamicImage) -> DynamicImage {
+pub fn crop_transparent_img(img: &DynamicImage) -> DynamicImage {
     let (w, h) = img.dimensions();
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0, 0);
     for (x, y, p) in img.pixels() {
@@ -109,8 +110,8 @@ fn pixelize_artwork_to_sprite(img: &DynamicImage, base_max: u32) -> RgbaImage {
     premul_resize(&rgba, tw, th, FilterType::Triangle, 145)
 }
 
-fn scale_retro_pixel_fit(img: &DynamicImage, max_w: u32, max_h: u32) -> RgbaImage {
-    let sprite = pixelize_artwork_to_sprite(img, 84);
+pub fn scale_pixel_art_for_gfx(img: &DynamicImage, max_w: u32, max_h: u32) -> RgbaImage {
+    let sprite = pixelize_artwork_to_sprite(img, 88);
     let (sw, sh) = sprite.dimensions();
     if sw <= max_w && sh <= max_h {
         let k = (max_w / sw.max(1)).min(max_h / sh.max(1)).max(1);
@@ -119,7 +120,7 @@ fn scale_retro_pixel_fit(img: &DynamicImage, max_w: u32, max_h: u32) -> RgbaImag
         let sc = (max_w as f32 / sw.max(1) as f32).min(max_h as f32 / sh.max(1) as f32);
         let tw = ((sw as f32 * sc).round() as u32).clamp(8, max_w);
         let th = ((sh as f32 * sc).round() as u32).clamp(8, max_h);
-        premul_resize(&sprite, tw, th, FilterType::Triangle, 125)
+        DynamicImage::ImageRgba8(sprite).resize_exact(tw, th, FilterType::Nearest).to_rgba8()
     }
 }
 
@@ -143,10 +144,10 @@ pub fn resize_hq(img: &DynamicImage, target_w: u32, target_h: u32) -> DynamicIma
             }
             return DynamicImage::ImageRgba8(canvas);
         }
-        return DynamicImage::ImageRgba8(premul_resize(&rgba, tw, th, FilterType::Triangle, 115));
+        return DynamicImage::ImageRgba8(DynamicImage::ImageRgba8(rgba).resize_exact(tw, th, FilterType::Nearest).to_rgba8());
     }
 
-    DynamicImage::ImageRgba8(premul_resize(&rgba, tw, th, FilterType::Lanczos3, 115))
+    DynamicImage::ImageRgba8(premul_resize(&rgba, tw, th, FilterType::Lanczos3, 120))
 }
 
 pub fn render_image_halfblock(img: &DynamicImage, silhouette: bool) -> (usize, Vec<String>) {
@@ -172,7 +173,7 @@ pub fn render_image_halfblock(img: &DynamicImage, silhouette: bool) -> (usize, V
 }
 
 fn render_rgba_lines(img: &DynamicImage, max_width: u32, silhouette: bool) -> (usize, Vec<String>) {
-    let cropped = crop_transparent(img);
+    let cropped = crop_transparent_img(img);
     let (cw, ch) = cropped.dimensions();
     let final_img = if cw > max_width {
         let raw_h = ((ch as f32 / cw.max(1) as f32) * max_width as f32).round().max(2.0) as u32;
@@ -225,9 +226,38 @@ pub fn decode_gif_hq(bytes: &[u8], max_frames: usize) -> Vec<(DynamicImage, u64)
         }
     }
     if let Ok(img) = image::load_from_memory(bytes) {
-        return vec![(crop_transparent(&img), 160)];
+        return vec![(crop_transparent_img(&img), 160)];
     }
     vec![]
+}
+
+pub fn fetch_first_image(urls: &[String]) -> Option<DynamicImage> {
+    for url in urls {
+        if url.is_empty() { continue; }
+        if let Some(bytes) = fetch_bytes(url) {
+            if let Ok(img) = image::load_from_memory(&bytes) {
+                return Some(crop_transparent_img(&img));
+            }
+        }
+    }
+    None
+}
+
+pub fn pixel_sprite_candidates(raw_slug: &str, primary_fallback: &str, secondary_fallback: &str, shiny: bool) -> Vec<String> {
+    let sd = showdown_slug(raw_slug);
+    let mut urls = Vec::new();
+    if !sd.is_empty() {
+        if shiny {
+            urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5-shiny/{}.png", sd));
+        } else {
+            urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5/{}.png", sd));
+        }
+    }
+    if !primary_fallback.is_empty() { urls.push(primary_fallback.to_string()); }
+    if !secondary_fallback.is_empty() && secondary_fallback != primary_fallback {
+        urls.push(secondary_fallback.to_string());
+    }
+    urls
 }
 
 pub fn fetch_animated_form_frames(data: &Value, back: bool, shiny: bool, max_frames: usize) -> Vec<(DynamicImage, u64)> {
@@ -239,26 +269,30 @@ pub fn fetch_animated_form_frames(data: &Value, back: bool, shiny: bool, max_fra
     if back {
         if shiny {
             urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5ani-back-shiny/{}.gif", sd));
-            urls.push(format!("https://play.pokemonshowdown.com/sprites/ani-back-shiny/{}.gif", sd));
+            urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5-back-shiny/{}.png", sd));
             urls.push(format!("https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/shiny/{}.png", form_id));
+            urls.push(format!("https://play.pokemonshowdown.com/sprites/ani-back-shiny/{}.gif", sd));
         } else {
             urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5ani-back/{}.gif", sd));
-            urls.push(format!("https://play.pokemonshowdown.com/sprites/ani-back/{}.gif", sd));
+            urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5-back/{}.png", sd));
             urls.push(format!("https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/{}.png", form_id));
+            urls.push(format!("https://play.pokemonshowdown.com/sprites/ani-back/{}.gif", sd));
         }
     }
     if shiny {
         urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5ani-shiny/{}.gif", sd));
-        urls.push(format!("https://play.pokemonshowdown.com/sprites/ani-shiny/{}.gif", sd));
+        urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5-shiny/{}.png", sd));
         if let Some(u) = data["shiny_sprite"].as_str().filter(|s| !s.is_empty()) { urls.push(u.to_string()); }
+        urls.push(format!("https://play.pokemonshowdown.com/sprites/ani-shiny/{}.gif", sd));
         if let Some(u) = data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()) { urls.push(u.to_string()); }
     } else {
         if !back {
             if let Some(u) = data["animated_sprite"].as_str().filter(|s| !s.is_empty()) { urls.push(u.to_string()); }
         }
         urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5ani/{}.gif", sd));
-        urls.push(format!("https://play.pokemonshowdown.com/sprites/ani/{}.gif", sd));
+        urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5/{}.png", sd));
         if let Some(u) = data["normal_sprite"].as_str().filter(|s| !s.is_empty()) { urls.push(u.to_string()); }
+        urls.push(format!("https://play.pokemonshowdown.com/sprites/ani/{}.gif", sd));
         if let Some(u) = data["hd_artwork"].as_str().filter(|s| !s.is_empty()) { urls.push(u.to_string()); }
     }
 
@@ -522,7 +556,7 @@ pub fn play_animated_sprite(data: &Value, infinite: bool, shiny: bool) {
     }
 }
 
-fn encode_sixel_adaptive(img: &RgbaImage) -> String {
+pub fn encode_sixel_image(img: &RgbaImage) -> String {
     let (w, h) = img.dimensions();
     let mut sums = vec![(0u64, 0u64, 0u64, 0u32); 32768];
     for p in img.pixels() {
@@ -681,7 +715,7 @@ fn emit_gfx_image(comp: &RgbaImage, is_kitty: bool, is_sixel: bool, tw: usize) {
             println!("\n");
         }
     } else if is_sixel {
-        let six = encode_sixel_adaptive(comp);
+        let six = encode_sixel_image(comp);
         if !six.is_empty() {
             print!("{}{}\n\n", left_pad, six);
             let _ = io::stdout().flush();
@@ -690,56 +724,63 @@ fn emit_gfx_image(comp: &RgbaImage, is_kitty: bool, is_sixel: bool, tw: usize) {
 }
 
 fn render_gfx_gallery(data: &Value, shiny_only: bool, gold_theme: bool, target_cols: usize, pixel_art: bool) -> bool {
-    let Some((is_kitty, is_sixel)) = detect_gfx_protocol() else { return false; };
+    let Some((is_kitty, is_sixel)) = detect_terminal_gfx() else { return false; };
 
     let types: Vec<String> = data["types"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
     let theme = if shiny_only || gold_theme { Theme { primary: (255, 215, 70), secondary: (255, 120, 220) } } else { theme_for_types(&types) };
+    let base_slug = data["raw_slug"].as_str().filter(|s| !s.is_empty()).or_else(|| data["name"].as_str()).unwrap_or("");
 
-    let mut jobs: Vec<(String, String)> = Vec::new();
-    let u_norm = if pixel_art {
-        data["normal_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork"].as_str()).unwrap_or("")
+    let mut jobs: Vec<(String, Vec<String>)> = Vec::new();
+    let norm_sp = data["normal_sprite"].as_str().unwrap_or("");
+    let shiny_sp = data["shiny_sprite"].as_str().unwrap_or("");
+    let norm_hd = data["hd_artwork"].as_str().unwrap_or("");
+    let shiny_hd = data["hd_artwork_shiny"].as_str().unwrap_or("");
+
+    let base_norm_urls = if pixel_art {
+        pixel_sprite_candidates(base_slug, norm_sp, norm_hd, false)
     } else {
-        data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("")
+        vec![norm_hd.to_string(), norm_sp.to_string()]
     };
-    let u_shiny = if pixel_art {
-        data["shiny_sprite"].as_str().filter(|s| !s.is_empty()).or_else(|| data["hd_artwork_shiny"].as_str()).unwrap_or("")
+    let base_shiny_urls = if pixel_art {
+        pixel_sprite_candidates(base_slug, shiny_sp, shiny_hd, true)
     } else {
-        data["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()).or_else(|| data["shiny_sprite"].as_str()).unwrap_or("")
+        vec![shiny_hd.to_string(), shiny_sp.to_string(), norm_hd.to_string()]
     };
 
     if shiny_only {
-        let u = if !u_shiny.is_empty() { u_shiny } else { u_norm };
-        if !u.is_empty() { jobs.push(("SHINY".into(), u.into())); }
+        if !base_shiny_urls.is_empty() { jobs.push(("SHINY".into(), base_shiny_urls)); }
     } else {
-        if !u_norm.is_empty() { jobs.push(("NORMAL".into(), u_norm.into())); }
-        if !u_shiny.is_empty() && u_shiny != u_norm { jobs.push(("SHINY".into(), u_shiny.into())); }
+        if !base_norm_urls.is_empty() { jobs.push(("NORMAL".into(), base_norm_urls)); }
+        if !base_shiny_urls.is_empty() { jobs.push(("SHINY".into(), base_shiny_urls)); }
     }
 
     if let Some(gal) = data["forms_gallery"].as_array() {
         for item in gal {
             let lbl = item["label"].as_str().unwrap_or("FORM");
-            let u = if shiny_only {
+            let fslug = item["slug"].as_str().unwrap_or(lbl);
+            let fp = item["pixel"].as_str().unwrap_or("");
+            let fps = item["pixel_shiny"].as_str().unwrap_or("");
+            let fhd = item["hd"].as_str().unwrap_or("");
+            let fhds = item["hd_shiny"].as_str().unwrap_or("");
+
+            let urls = if shiny_only {
                 if pixel_art {
-                    item["pixel_shiny"].as_str().filter(|s| !s.is_empty())
-                        .or_else(|| item["hd_shiny"].as_str().filter(|s| !s.is_empty()))
-                        .or_else(|| item["pixel"].as_str().filter(|s| !s.is_empty()))
-                        .or_else(|| item["hd"].as_str()).unwrap_or("")
+                    let mut u = pixel_sprite_candidates(fslug, fps, fhds, true);
+                    if !fp.is_empty() { u.push(fp.to_string()); }
+                    if !fhd.is_empty() { u.push(fhd.to_string()); }
+                    u
                 } else {
-                    item["hd_shiny"].as_str().filter(|s| !s.is_empty())
-                        .or_else(|| item["hd"].as_str().filter(|s| !s.is_empty()))
-                        .or_else(|| item["pixel_shiny"].as_str().filter(|s| !s.is_empty()))
-                        .or_else(|| item["pixel"].as_str()).unwrap_or("")
+                    vec![fhds.to_string(), fhd.to_string(), fps.to_string(), fp.to_string()]
                 }
             } else if pixel_art {
-                item["pixel"].as_str().filter(|s| !s.is_empty())
-                    .or_else(|| item["hd"].as_str()).unwrap_or("")
+                pixel_sprite_candidates(fslug, fp, fhd, false)
             } else {
-                item["hd"].as_str().filter(|s| !s.is_empty())
-                    .or_else(|| item["pixel"].as_str()).unwrap_or("")
+                vec![fhd.to_string(), fp.to_string()]
             };
-            if !u.is_empty() {
+
+            if urls.iter().any(|u| !u.is_empty()) {
                 let tag = if shiny_only { format!("{} SHINY", lbl) } else { lbl.to_string() };
-                jobs.push((tag, u.to_string()));
+                jobs.push((tag, urls));
             }
         }
     }
@@ -748,13 +789,9 @@ fn render_gfx_gallery(data: &Value, shiny_only: bool, gold_theme: bool, target_c
     let mut loaded: Vec<(String, DynamicImage)> = Vec::new();
     for chunk in jobs.chunks(8) {
         let batch: Vec<(String, DynamicImage)> = thread::scope(|s| {
-            let hs: Vec<_> = chunk.iter().map(|(l, u)| {
-                let (l, u) = (l.clone(), u.clone());
-                s.spawn(move || {
-                    let b = fetch_bytes(&u)?;
-                    let img = image::load_from_memory(&b).ok()?;
-                    Some((l, crop_transparent(&img)))
-                })
+            let hs: Vec<_> = chunk.iter().map(|(l, us)| {
+                let (l, us) = (l.clone(), us.clone());
+                s.spawn(move || fetch_first_image(&us).map(|img| (l, img)))
             }).collect();
             hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
         });
@@ -772,10 +809,10 @@ fn render_gfx_gallery(data: &Value, shiny_only: bool, gold_theme: bool, target_c
         else { 1 };
 
     let gap: u32 = if usable_cols >= 120 { 36 } else { 24 };
-    let max_h: u32 = (((th as u32) * 20 * 48) / 100).clamp(280, 440);
+    let max_h: u32 = (((th as u32) * 20 * 48) / 100).clamp(240, 440);
     let cols_u = per_row as u32;
     let max_w_per_tile = (target_px_w.saturating_sub(gap * cols_u.saturating_sub(1))) / cols_u.max(1);
-    let unit_px = max_w_per_tile.min(max_h).clamp(220, 440);
+    let unit_px = max_w_per_tile.min(max_h).clamp(180, 440);
     let lbl_scale: u32 = if unit_px >= 300 { 3 } else { 2 };
     let header_h: u32 = if lbl_scale == 3 { 42 } else { 30 };
 
@@ -783,14 +820,14 @@ fn render_gfx_gallery(data: &Value, shiny_only: bool, gold_theme: bool, target_c
         let cols = chunk.len() as u32;
         let canvas_w = cols * unit_px + cols.saturating_sub(1) * gap;
         let mut tiles: Vec<(String, RgbaImage)> = Vec::with_capacity(chunk.len());
-        let mut row_art_h = 160u32;
+        let mut row_art_h = 140u32;
         for (label, img) in chunk {
             let r = if pixel_art {
-                scale_retro_pixel_fit(img, unit_px, unit_px)
+                scale_pixel_art_for_gfx(img, unit_px, unit_px)
             } else {
                 let (iw, ih) = img.dimensions();
                 if iw <= 128 && ih <= 128 {
-                    scale_retro_pixel_fit(img, unit_px, unit_px)
+                    scale_pixel_art_for_gfx(img, unit_px, unit_px)
                 } else {
                     img.resize(unit_px, unit_px, FilterType::Lanczos3).to_rgba8()
                 }
@@ -838,53 +875,53 @@ fn render_vs_gfx(
     d2: &Value, l2: &str, c2: Rgb, h2: f32,
     shiny: bool, target_cols: usize, pixel_art: bool,
 ) -> bool {
-    let Some((is_kitty, is_sixel)) = detect_gfx_protocol() else { return false; };
-    let pick_url = |d: &Value| -> String {
+    let Some((is_kitty, is_sixel)) = detect_terminal_gfx() else { return false; };
+    let build_urls = |d: &Value| -> Vec<String> {
+        let slug = d["raw_slug"].as_str().filter(|s| !s.is_empty()).or_else(|| d["name"].as_str()).unwrap_or("");
+        let n_sp = d["normal_sprite"].as_str().unwrap_or("");
+        let s_sp = d["shiny_sprite"].as_str().unwrap_or("");
+        let n_hd = d["hd_artwork"].as_str().unwrap_or("");
+        let s_hd = d["hd_artwork_shiny"].as_str().unwrap_or("");
         if pixel_art {
             if shiny {
-                d["shiny_sprite"].as_str().filter(|s| !s.is_empty())
-                    .or_else(|| d["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty()))
-                    .or_else(|| d["normal_sprite"].as_str().filter(|s| !s.is_empty()))
-                    .or_else(|| d["hd_artwork"].as_str()).unwrap_or("").to_string()
+                let mut u = pixel_sprite_candidates(slug, s_sp, s_hd, true);
+                if !n_sp.is_empty() { u.push(n_sp.to_string()); }
+                if !n_hd.is_empty() { u.push(n_hd.to_string()); }
+                u
             } else {
-                d["normal_sprite"].as_str().filter(|s| !s.is_empty())
-                    .or_else(|| d["hd_artwork"].as_str()).unwrap_or("").to_string()
+                pixel_sprite_candidates(slug, n_sp, n_hd, false)
             }
         } else if shiny {
-            d["hd_artwork_shiny"].as_str().filter(|s| !s.is_empty())
-                .or_else(|| d["shiny_sprite"].as_str().filter(|s| !s.is_empty()))
-                .or_else(|| d["hd_artwork"].as_str().filter(|s| !s.is_empty()))
-                .or_else(|| d["normal_sprite"].as_str()).unwrap_or("").to_string()
+            vec![s_hd.to_string(), s_sp.to_string(), n_hd.to_string(), n_sp.to_string()]
         } else {
-            d["hd_artwork"].as_str().filter(|s| !s.is_empty())
-                .or_else(|| d["normal_sprite"].as_str()).unwrap_or("").to_string()
+            vec![n_hd.to_string(), n_sp.to_string()]
         }
     };
-    let (u1, u2) = (pick_url(d1), pick_url(d2));
+    let (u1, u2) = (build_urls(d1), build_urls(d2));
     let (i1, i2) = thread::scope(|s| {
-        let j1 = s.spawn(|| fetch_bytes(&u1).and_then(|b| image::load_from_memory(&b).ok()).map(|im| crop_transparent(&im)));
-        let j2 = s.spawn(|| fetch_bytes(&u2).and_then(|b| image::load_from_memory(&b).ok()).map(|im| crop_transparent(&im)));
+        let j1 = s.spawn(|| fetch_first_image(&u1));
+        let j2 = s.spawn(|| fetch_first_image(&u2));
         (j1.join().ok().flatten(), j2.join().ok().flatten())
     });
     let (Some(img1), Some(img2)) = (i1, i2) else { return false; };
 
     let (tw, th) = current_term_dims();
-    let max_canvas_w = ((target_cols.min(tw.saturating_sub(2)) as u32) * 10).clamp(480, 1680);
+    let max_canvas_w = ((target_cols.min(tw.saturating_sub(2)) as u32) * 10).clamp(440, 1680);
     let vs_gap: u32 = if max_canvas_w >= 1100 { 220 } else { 140 };
-    let slot_w = (max_canvas_w.saturating_sub(vs_gap) / 2).clamp(180, 540);
-    let max_h = (((th as u32) * 20 * 46) / 100).clamp(260, 440);
+    let slot_w = (max_canvas_w.saturating_sub(vs_gap) / 2).clamp(150, 540);
+    let max_h = (((th as u32) * 20 * 46) / 100).clamp(220, 440);
     let unit = slot_w.min(max_h);
 
     let (v1, v2) = (h1.clamp(0.15, 8.0).powf(0.38), h2.clamp(0.15, 8.0).powf(0.38));
     let ref_v = v1.max(v2).max(0.95);
-    let u1_h = ((unit as f32 * (v1 / ref_v).clamp(0.48, 1.0)).round() as u32).max(140);
-    let u2_h = ((unit as f32 * (v2 / ref_v).clamp(0.48, 1.0)).round() as u32).max(140);
+    let u1_h = ((unit as f32 * (v1 / ref_v).clamp(0.48, 1.0)).round() as u32).max(120);
+    let u2_h = ((unit as f32 * (v2 / ref_v).clamp(0.48, 1.0)).round() as u32).max(120);
 
-    let r1 = if pixel_art { scale_retro_pixel_fit(&img1, slot_w, u1_h) }
-        else if img1.width() <= 128 && img1.height() <= 128 { scale_retro_pixel_fit(&img1, slot_w, u1_h) }
+    let r1 = if pixel_art { scale_pixel_art_for_gfx(&img1, slot_w, u1_h) }
+        else if img1.width() <= 128 && img1.height() <= 128 { scale_pixel_art_for_gfx(&img1, slot_w, u1_h) }
         else { img1.resize(slot_w, u1_h, FilterType::Lanczos3).to_rgba8() };
-    let r2 = if pixel_art { scale_retro_pixel_fit(&img2, slot_w, u2_h) }
-        else if img2.width() <= 128 && img2.height() <= 128 { scale_retro_pixel_fit(&img2, slot_w, u2_h) }
+    let r2 = if pixel_art { scale_pixel_art_for_gfx(&img2, slot_w, u2_h) }
+        else if img2.width() <= 128 && img2.height() <= 128 { scale_pixel_art_for_gfx(&img2, slot_w, u2_h) }
         else { img2.resize(slot_w, u2_h, FilterType::Lanczos3).to_rgba8() };
 
     let lbl_scale: u32 = if slot_w >= 320 { 3 } else { 2 };
