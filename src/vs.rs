@@ -16,8 +16,7 @@ use crate::graphics::{
 };
 use crate::{
     center_str, defensive_multipliers, detect_archetype, fetch_bytes, fetch_pokemon, get_stat,
-    hp_bar, pad_left, pad_right, rand_seed, run_top_pager, spawn_play_cry, term_dims, type_rgb,
-    wrap_text, Rgb,
+    hp_bar, pad_left, pad_right, rand_seed, spawn_play_cry, term_dims, type_rgb, wrap_text, Rgb,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1168,7 +1167,7 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
     let hp_w = cw.saturating_sub(24).clamp(6, 42);
     let pad_e = cw.saturating_sub(24 + hp_w);
     box_lines.push(format!("{}{} {} {} {:>3}%{} {}", margin, bv, pad_right(&f1.name, 16).truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), hp_bar(end_hp1, f1.max_hp, hp_w), pct1, " ".repeat(pad_e), bv));
-    box_lines.push(format!("{}{} {} {} {:>3}%{} {}", margin, bv, pad_right(&f2.name, 16).truecolor(f2.color.0, f2.color.1, f1.color.2).bold(), hp_bar(end_hp2, f2.max_hp, hp_w), pct2, " ".repeat(pad_e), bv));
+    box_lines.push(format!("{}{} {} {} {:>3}%{} {}", margin, bv, pad_right(&f2.name, 16).truecolor(f2.color.0, f2.color.1, f2.color.2).bold(), hp_bar(end_hp2, f2.max_hp, hp_w), pct2, " ".repeat(pad_e), bv));
     push_wrapped_row(&mut box_lines, &margin, &format!("WINNER: {} (KO in {} turns | Tip: add --animate or -hd!)", winner, steps.last().map(|s| s.turn).unwrap_or(1)), gold, true, cw, gold);
     box_lines.push(format!("{}{}", margin, format!("╰{}╯", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2)));
     box_lines.push(String::new());
@@ -1176,44 +1175,34 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
     let l1 = format!("[P1] {} ({:.1}m)", f1.name, f1.height_m);
     let l2 = format!("[P2] {} ({:.1}m)", f2.name, f2.height_m);
 
-    if hd_mode {
-        let mut out = io::stdout();
-        let _ = write!(out, "\x1b[2J\x1b[H");
-        let _ = out.flush();
-        println!();
-        for l in &title_lines { println!("{}", l); }
-        println!();
-        if render_vs_hd_artwork(&d1, &l1, f1.color, f1.height_m, &d2, &l2, f2.color, f2.height_m, shiny, inner_w + 2) {
-            for l in &box_lines { println!("{}", l); }
-            if let Some(h) = audio_h { let _ = h.join(); }
-            return;
+    println!();
+    for l in &title_lines { println!("{}", l); }
+    println!();
+
+    let rendered_gfx = if hd_mode {
+        render_vs_hd_artwork(&d1, &l1, f1.color, f1.height_m, &d2, &l2, f2.color, f2.height_m, shiny, inner_w + 2)
+    } else if tw >= 60 {
+        render_vs_pixel_artwork(&d1, &l1, f1.color, f1.height_m, &d2, &l2, f2.color, f2.height_m, shiny, inner_w + 2)
+    } else {
+        false
+    };
+
+    if !rendered_gfx {
+        let (raw1, raw2) = thread::scope(|s| {
+            let h1 = s.spawn(|| fetch_pixel_vs_frame(&d1, shiny));
+            let h2 = s.spawn(|| fetch_pixel_vs_frame(&d2, shiny));
+            (h1.join().unwrap_or_default(), h2.join().unwrap_or_default())
+        });
+        let usable_w = if tw >= 120 { (inner_w + 2).saturating_sub(24) } else if tw >= 76 { tw.saturating_sub(20) } else { tw.saturating_sub(6) };
+        let max_sp_h: usize = if th >= 50 { 32 } else if th >= 38 { 26 } else if th >= 28 { 21 } else { 15 };
+        let max_up: f32 = if tw >= 140 && th >= 34 { 3.0 } else if tw >= 100 { 2.0 } else { 1.5 };
+        let (b1, b2) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, usable_w, max_sp_h, max_up);
+        let (sp1, sp2) = (&b1[0], &b2[0]);
+        for l in build_vs_sprite_lines(&l1, sp1.0, &sp1.1, f1.color, &l2, sp2.0, &sp2.1, f2.color, tw) {
+            println!("{}", l);
         }
     }
 
-    if tw >= 60 && render_vs_pixel_artwork(&d1, &l1, f1.color, f1.height_m, &d2, &l2, f2.color, f2.height_m, shiny, inner_w + 2) {
-        for l in &box_lines { println!("{}", l); }
-        if let Some(h) = audio_h { let _ = h.join(); }
-        return;
-    }
-
-    let (raw1, raw2) = thread::scope(|s| {
-        let h1 = s.spawn(|| fetch_pixel_vs_frame(&d1, shiny));
-        let h2 = s.spawn(|| fetch_pixel_vs_frame(&d2, shiny));
-        (h1.join().unwrap_or_default(), h2.join().unwrap_or_default())
-    });
-    let usable_w = if tw >= 120 { (inner_w + 2).saturating_sub(24) } else if tw >= 76 { tw.saturating_sub(20) } else { tw.saturating_sub(6) };
-    let max_sp_h: usize = if th >= 50 { 32 } else if th >= 38 { 26 } else if th >= 28 { 21 } else { 15 };
-    let max_up: f32 = if tw >= 140 && th >= 34 { 3.0 } else if tw >= 100 { 2.0 } else { 1.5 };
-    let (b1, b2) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, usable_w, max_sp_h, max_up);
-    let (sp1, sp2) = (&b1[0], &b2[0]);
-
-    let mut page: Vec<String> = Vec::new();
-    page.push(String::new());
-    page.extend(title_lines);
-    page.push(String::new());
-    page.extend(build_vs_sprite_lines(&l1, sp1.0, &sp1.1, f1.color, &l2, sp2.0, &sp2.1, f2.color, tw));
-    page.extend(box_lines);
-
-    run_top_pager(&page, &format!("{} VS {}", f1.name, f2.name), gold);
+    for l in &box_lines { println!("{}", l); }
     if let Some(h) = audio_h { let _ = h.join(); }
 }
