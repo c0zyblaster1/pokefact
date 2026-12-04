@@ -1122,7 +1122,7 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
     if key.is_empty() { return None; }
     if !force_refresh {
         if let Some(cached) = load_cache(&key) {
-            if cached.get("art_v").and_then(|v| v.as_i64()) == Some(5) { return Some(cached); }
+            if cached.get("art_v").and_then(|v| v.as_i64()) == Some(6) { return Some(cached); }
         }
     }
 
@@ -1142,7 +1142,7 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
         key = fixed;
         if !force_refresh {
             if let Some(cached) = load_cache(&key) {
-                if cached.get("art_v").and_then(|v| v.as_i64()) == Some(5) { return Some(cached); }
+                if cached.get("art_v").and_then(|v| v.as_i64()) == Some(6) { return Some(cached); }
             }
         }
         let p_json = http_get_json(&format!("https://pokeapi.co/api/v2/pokemon/{}", key))?;
@@ -1394,7 +1394,7 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
     }
 
     let compiled = serde_json::json!({
-        "art_v": 5, "id": dex_id, "form_id": id, "raw_slug": raw_slug, "species": species_name, "is_gmax": is_gmax,
+        "art_v": 6, "id": dex_id, "form_id": id, "raw_slug": raw_slug, "species": species_name, "is_gmax": is_gmax,
         "name": display_name, "genus": genus, "generation": generation, "category_tag": category_tag,
         "capture_rate": capture_rate, "gender": gender_str, "egg_groups": egg_groups, "ev_yield": ev_yield,
         "height": height, "weight": weight, "cry_url": cry_url, "types": types, "abilities": abilities, "stats": stats,
