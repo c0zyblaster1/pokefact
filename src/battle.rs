@@ -1230,7 +1230,7 @@ fn build_menu_rows(
                 two_col_row(&a0, c0, b0, &a1, c1, b1, cw),
                 two_col_row(&a2, c2, b2, &a3, c3, b3, cw),
                 two_col_row(&a4, c4, b4, &a5, c5, b5, cw),
-                two_col_row(&format!("{} | {}", a6, a7), c6, b6 || b7, if bgm_muted { "[M] Unmute | [0] Back" } else { "[M] Mute | [0] Back" }, dim, false, cw),
+                two_col_row(&format!("{} | {}", a6, a7), if b7 { c7 } else { c6 }, b6 || b7, if bgm_muted { "[M] Unmute | [0] Back" } else { "[M] Mute | [0] Back" }, dim, false, cw),
             ]
         }
     }
