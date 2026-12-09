@@ -5,21 +5,26 @@ use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colored::*;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
+use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use image::{imageops::FilterType, DynamicImage, GenericImageView, Rgba, RgbaImage};
+use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value;
 
-use crate::audio::{auto_select_track, play_victory_fanfare, BgmPlayer};
+use crate::audio::{auto_select_track, play_sfx, play_victory_fanfare, BgmPlayer, SfxKind};
 use crate::battle::{build_optimal_movepool, BattleMove};
 use crate::graphics::{
-    detect_terminal_gfx, encode_sixel_opaque, fetch_animated_form_frames, render_image_halfblock,
-    render_vs_hd_artwork, render_vs_pixel_artwork, scale_pixel_art_for_gfx, vs_emblem,
+    detect_terminal_gfx, encode_sixel_opaque, fetch_animated_form_frames, fetch_cached_bytes,
+    fit_visual_box, render_image_quadrant, render_vs_hd_artwork, render_vs_pixel_artwork,
+    resize_pixel_crisp, scale_pixel_art_for_gfx, tint_image, vs_emblem, SpriteTint,
 };
 use crate::{
-    center_str, defensive_multipliers, detect_archetype, fetch_bytes, fetch_pokemon, get_stat,
-    hp_bar, pad_left, pad_right, rand_seed, spawn_play_cry, term_dims, type_rgb, wrap_text, Rgb,
+    center_str, defensive_multipliers, detect_archetype, fetch_pokemon, get_stat, hp_bar,
+    pad_left, pad_right, rand_seed, spawn_play_cry, term_dims, type_rgb, wrap_text, Rgb,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -35,6 +40,16 @@ impl VsStatus {
             VsStatus::Poison(_) => " [TOX]",
             VsStatus::Frostbite => " [FRZ]",
         }
+    }
+}
+
+fn state_tint(st: VsStatus, tera: bool) -> SpriteTint {
+    match st {
+        VsStatus::Burn => SpriteTint::Burn,
+        VsStatus::Poison(_) => SpriteTint::Poison,
+        VsStatus::Frostbite => SpriteTint::Frostbite,
+        VsStatus::Paralyze => SpriteTint::Paralyze,
+        _ => if tera { SpriteTint::Tera } else { SpriteTint::None },
     }
 }
 
@@ -226,6 +241,9 @@ struct VsStep {
     move_name: String,
     move_type: String,
     is_status: bool,
+    is_tera: bool,
+    crit: bool,
+    eff: f32,
     dmg: i32,
     hp1_before: i32,
     hp2_before: i32,
@@ -258,6 +276,7 @@ struct VsAnalytics {
     biggest_hit_by: String,
     biggest_hit_move: String,
     ko_move: String,
+    hp_timeline: Vec<(u8, u8)>,
 }
 
 enum PaneRow {
@@ -289,6 +308,7 @@ impl VsScreenGuard {
         }
         let mut out = io::stdout();
         let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J");
+        let _ = execute!(out, EnableMouseCapture);
         let _ = out.flush();
         Self { used_stty }
     }
@@ -296,6 +316,10 @@ impl VsScreenGuard {
 
 impl Drop for VsScreenGuard {
     fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = execute!(out, DisableMouseCapture);
+        let _ = write!(out, "\x1b_Ga=d,d=A\x1b\\\x1b[?25h\x1b[?1049l");
+        let _ = out.flush();
         let _ = disable_raw_mode();
         if self.used_stty {
             #[cfg(unix)]
@@ -304,13 +328,8 @@ impl Drop for VsScreenGuard {
                 let _ = Command::new("stty").arg("sane").stdin(Stdio::inherit()).stdout(Stdio::null()).stderr(Stdio::null()).status();
             }
         }
-        let mut out = io::stdout();
-        let _ = write!(out, "\x1b_Ga=d,d=A\x1b\\\x1b[?25h\x1b[?1049l");
-        let _ = out.flush();
     }
 }
-
-fn visual_scale(height_m: f32) -> f32 { height_m.clamp(0.15, 8.0).powf(0.36) }
 
 fn stage_mult(s: i32) -> f32 {
     let c = s.clamp(-6, 6);
@@ -487,6 +506,27 @@ fn calc_dmg(mv: &BattleMove, atk: &VsFighter, def: &VsFighter, def_side: SideFie
     (dmg, eff, None)
 }
 
+fn vs_win_probability(s1: &VsFighter, s2: &VsFighter, field: FieldState) -> u32 {
+    if s1.hp <= 0 { return 0; }
+    if s2.hp <= 0 { return 100; }
+    let mut sc1 = (s1.hp as f32 / s1.max_hp.max(1) as f32) * 100.0;
+    let mut sc2 = (s2.hp as f32 / s2.max_hp.max(1) as f32) * 100.0;
+    let (sp1, sp2) = (eff_speed(s1, field.p1, field), eff_speed(s2, field.p2, field));
+    let p1_fast = if field.trick_room > 0 { sp1 < sp2 } else { sp1 > sp2 };
+    if p1_fast { sc1 += 9.0; } else if sp2 != sp1 { sc2 += 9.0; }
+    sc1 += (s1.stages.iter().sum::<i32>() as f32) * 6.0;
+    sc2 += (s2.stages.iter().sum::<i32>() as f32) * 6.0;
+    let b1 = s1.moves.iter().filter(|m| !m.is_status)
+        .map(|m| calc_dmg(m, s1, s2, field.p2, field, false, 0.92).0 as f32 / s2.max_hp.max(1) as f32 * 28.0)
+        .fold(0.0f32, f32::max);
+    let b2 = s2.moves.iter().filter(|m| !m.is_status)
+        .map(|m| calc_dmg(m, s2, s1, field.p1, field, false, 0.92).0 as f32 / s1.max_hp.max(1) as f32 * 28.0)
+        .fold(0.0f32, f32::max);
+    sc1 = (sc1 + b1).max(5.0);
+    sc2 = (sc2 + b2).max(5.0);
+    ((sc1 / (sc1 + sc2)) * 100.0).round().clamp(5.0, 95.0) as u32
+}
+
 fn best_move_index(atk: &VsFighter, def: &VsFighter, atk_side: SideField, def_side: SideField, field: FieldState) -> usize {
     if let Some((locked_i, _)) = atk.outrage_lock { return locked_i; }
     if let Some(lock) = &atk.choice_lock {
@@ -548,6 +588,7 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
     let mut field = FieldState::default();
     let mut steps = Vec::new();
     let mut analytics = VsAnalytics::default();
+    analytics.hp_timeline.push((100, 100));
 
     for p1_entry in [true, false] {
         let (aname, ab, acol) = if p1_entry { (f1.name.clone(), f1.ability.clone(), f1.color) } else { (f2.name.clone(), f2.ability.clone(), f2.color) };
@@ -587,7 +628,8 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
         if let Some(msg) = entry_msg {
             steps.push(VsStep {
                 turn: 0, p1_attacks: p1_entry, move_name: ab, move_type: "Normal".into(), is_status: true,
-                dmg: 0, hp1_before: f1.hp, hp2_before: f2.hp, hp1_after: f1.hp, hp2_after: f2.hp,
+                is_tera: false, crit: false, eff: 1.0, dmg: 0,
+                hp1_before: f1.hp, hp2_before: f2.hp, hp1_after: f1.hp, hp2_after: f2.hp,
                 st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
                 stg1: f1.stages, stg2: f2.stages, tera1: f1.terastallized, tera2: f2.terastallized,
                 field, log_text: msg, col: acol,
@@ -606,8 +648,9 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
             analytics.p1_tera = true;
             let msg = format!("T{}: ★ {} TERASTALLIZED into pure {} type! (2x STAB) ★", turn, f1.name, f1.tera_type);
             steps.push(VsStep {
-                turn, p1_attacks: true, move_name: format!("Tera {}", f1.tera_type), move_type: f1.tera_type.clone(), is_status: true,
-                dmg: 0, hp1_before: f1.hp, hp2_before: f2.hp, hp1_after: f1.hp, hp2_after: f2.hp,
+                turn, p1_attacks: true, move_name: format!("Tera {}", f1.tera_type), move_type: f1.tera_type.clone(),
+                is_status: true, is_tera: true, crit: false, eff: 1.0, dmg: 0,
+                hp1_before: f1.hp, hp2_before: f2.hp, hp1_after: f1.hp, hp2_after: f2.hp,
                 st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
                 stg1: f1.stages, stg2: f2.stages, tera1: f1.terastallized, tera2: f2.terastallized,
                 field, log_text: msg, col: (255, 130, 235),
@@ -618,8 +661,9 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
             analytics.p2_tera = true;
             let msg = format!("T{}: ★ {} TERASTALLIZED into pure {} type! (2x STAB) ★", turn, f2.name, f2.tera_type);
             steps.push(VsStep {
-                turn, p1_attacks: false, move_name: format!("Tera {}", f2.tera_type), move_type: f2.tera_type.clone(), is_status: true,
-                dmg: 0, hp1_before: f1.hp, hp2_before: f2.hp, hp1_after: f1.hp, hp2_after: f2.hp,
+                turn, p1_attacks: false, move_name: format!("Tera {}", f2.tera_type), move_type: f2.tera_type.clone(),
+                is_status: true, is_tera: true, crit: false, eff: 1.0, dmg: 0,
+                hp1_before: f1.hp, hp2_before: f2.hp, hp1_after: f1.hp, hp2_after: f2.hp,
                 st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
                 stg1: f1.stages, stg2: f2.stages, tera1: f1.terastallized, tera2: f2.terastallized,
                 field, log_text: msg, col: (255, 130, 235),
@@ -662,8 +706,9 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
             };
             if let Some(msg) = blocked_msg {
                 steps.push(VsStep {
-                    turn, p1_attacks: p1_atk, move_name: "Status".into(), move_type: "Normal".into(), is_status: true,
-                    dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
+                    turn, p1_attacks: p1_atk, move_name: "Status".into(), move_type: "Normal".into(),
+                    is_status: true, is_tera: false, crit: false, eff: 1.0, dmg: 0,
+                    hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
                     st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
                     stg1: f1.stages, stg2: f2.stages, tera1: f1.terastallized, tera2: f2.terastallized,
                     field, log_text: msg, col: atk_col,
@@ -684,8 +729,9 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
             if nl == "protect" || nl == "detect" {
                 if p1_atk { f1.protected = true; } else { f2.protected = true; }
                 steps.push(VsStep {
-                    turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: true,
-                    dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
+                    turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype,
+                    is_status: true, is_tera: false, crit: false, eff: 1.0, dmg: 0,
+                    hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
                     st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
                     stg1: f1.stages, stg2: f2.stages, tera1: f1.terastallized, tera2: f2.terastallized,
                     field, log_text: format!("T{}: {} protected itself!", turn, atk_name), col: (110, 235, 255),
@@ -695,8 +741,9 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
             if !mv.target_self && (if p1_atk { f2.protected } else { f1.protected }) {
                 let dn = if p1_atk { &f2.name } else { &f1.name };
                 steps.push(VsStep {
-                    turn, p1_attacks: p1_atk, move_name: mv.name.clone(), move_type: mv.mtype, is_status: true,
-                    dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
+                    turn, p1_attacks: p1_atk, move_name: mv.name.clone(), move_type: mv.mtype,
+                    is_status: true, is_tera: false, crit: false, eff: 0.0, dmg: 0,
+                    hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
                     st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
                     stg1: f1.stages, stg2: f2.stages, tera1: f1.terastallized, tera2: f2.terastallized,
                     field, log_text: format!("T{}: {} protected itself from {}!", turn, dn, mv.name), col: (110, 235, 255),
@@ -706,8 +753,9 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
 
             if !mv.target_self && ((r % 100) as i32) >= mv.accuracy {
                 steps.push(VsStep {
-                    turn, p1_attacks: p1_atk, move_name: mv.name.clone(), move_type: mv.mtype, is_status: true,
-                    dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
+                    turn, p1_attacks: p1_atk, move_name: mv.name.clone(), move_type: mv.mtype,
+                    is_status: true, is_tera: false, crit: false, eff: 0.0, dmg: 0,
+                    hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
                     st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
                     stg1: f1.stages, stg2: f2.stages, tera1: f1.terastallized, tera2: f2.terastallized,
                     field, log_text: format!("T{}: {} used {} ({}% acc) — MISSED!", turn, atk_name, mv.name, mv.accuracy), col: atk_col,
@@ -794,8 +842,9 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
                     if let Some(m) = def_msg { msg = m; }
                 }
                 steps.push(VsStep {
-                    turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: true,
-                    dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
+                    turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype,
+                    is_status: true, is_tera: false, crit: false, eff: 1.0, dmg: 0,
+                    hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
                     st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
                     stg1: f1.stages, stg2: f2.stages, tera1: f1.terastallized, tera2: f2.terastallized,
                     field, log_text: msg, col: atk_col,
@@ -819,8 +868,9 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
                     format!("T{}: {}'s {} blocked {}!", turn, def.name, ab_name, mv.name)
                 };
                 steps.push(VsStep {
-                    turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: false,
-                    dmg: 0, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
+                    turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype,
+                    is_status: false, is_tera: false, crit: false, eff: 0.0, dmg: 0,
+                    hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
                     st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
                     stg1: f1.stages, stg2: f2.stages, tera1: f1.terastallized, tera2: f2.terastallized,
                     field, log_text: msg, col: (110, 235, 255),
@@ -911,8 +961,9 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
             let pct_dmg = (dmg as f32 / dmax.max(1) as f32 * 100.0).round() as i32;
             let msg = format!("T{}: {} -> {} ({}/{} {}BP): -{} HP ({}%){}{}{} | {}: {}/{}", turn, atk_name, mv.name, mv.mtype, cat, mv.power, dmg, pct_dmg, ctag, tag, notes, dn, dhp, dmax);
             steps.push(VsStep {
-                turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype, is_status: false,
-                dmg, hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
+                turn, p1_attacks: p1_atk, move_name: mv.name, move_type: mv.mtype,
+                is_status: false, is_tera: false, crit, eff, dmg,
+                hp1_before: hp1_b, hp2_before: hp2_b, hp1_after: f1.hp, hp2_after: f2.hp,
                 st1: f1.status, st2: f2.status, it1: f1.item, it2: f2.item,
                 stg1: f1.stages, stg2: f2.stages, tera1: f1.terastallized, tera2: f2.terastallized,
                 field, log_text: msg, col: atk_col,
@@ -941,6 +992,9 @@ fn simulate_full_battle(mut f1: VsFighter, mut f2: VsFighter) -> (Vec<VsStep>, i
                 _ => {}
             }
         }
+        let p1_pct = ((f1.hp.max(0) as f32 / f1.max_hp.max(1) as f32) * 100.0).round() as u8;
+        let p2_pct = ((f2.hp.max(0) as f32 / f2.max_hp.max(1) as f32) * 100.0).round() as u8;
+        analytics.hp_timeline.push((p1_pct, p2_pct));
         field.tick();
     }
 
@@ -982,49 +1036,6 @@ fn fmt_hud_name(name: &str, height_m: f32, st: VsStatus, tera: bool, max_w: usiz
     }
 }
 
-fn premul_lanczos_downscale(img: &DynamicImage, tw: u32, th: u32) -> DynamicImage {
-    let src = img.to_rgba8();
-    let (cw, ch) = src.dimensions();
-    let mut pm = RgbaImage::new(cw, ch);
-    for (x, y, p) in src.enumerate_pixels() {
-        let a = p[3] as u32;
-        pm.put_pixel(x, y, Rgba([((p[0] as u32 * a + 127) / 255) as u8, ((p[1] as u32 * a + 127) / 255) as u8, ((p[2] as u32 * a + 127) / 255) as u8, p[3]]));
-    }
-    let resized = DynamicImage::ImageRgba8(pm).resize_exact(tw, th, FilterType::Lanczos3).to_rgba8();
-    let mut out = RgbaImage::new(tw, th);
-    for (x, y, p) in resized.enumerate_pixels() {
-        let a = p[3] as u32;
-        if p[3] >= 95 && a > 0 {
-            out.put_pixel(x, y, Rgba([((p[0] as u32 * 255 + a / 2) / a).min(255) as u8, ((p[1] as u32 * 255 + a / 2) / a).min(255) as u8, ((p[2] as u32 * 255 + a / 2) / a).min(255) as u8, 255]));
-        } else {
-            out.put_pixel(x, y, Rgba([0, 0, 0, 0]));
-        }
-    }
-    DynamicImage::ImageRgba8(out)
-}
-
-fn scale_hb_sprite(img: &DynamicImage, tw: u32, th: u32) -> DynamicImage {
-    let (cw, ch) = img.dimensions();
-    let (tw, th) = (tw.max(4), th.max(4));
-    if tw >= cw && th >= ch && cw <= 128 && ch <= 128 {
-        let k = (tw / cw.max(1)).min(th / ch.max(1)).max(1);
-        let src = img.to_rgba8();
-        let (sw, sh) = (cw * k, ch * k);
-        let mut canvas = RgbaImage::from_pixel(tw, th, Rgba([0, 0, 0, 0]));
-        let (ox, oy) = (tw.saturating_sub(sw) / 2, th.saturating_sub(sh));
-        for y in 0..ch {
-            for x in 0..cw {
-                let p = *src.get_pixel(x, y);
-                if p[3] < 45 { continue; }
-                for dy in 0..k { for dx in 0..k { if ox + x * k + dx < tw && oy + y * k + dy < th { canvas.put_pixel(ox + x * k + dx, oy + y * k + dy, p); } } }
-            }
-        }
-        DynamicImage::ImageRgba8(canvas)
-    } else {
-        premul_lanczos_downscale(img, tw, th)
-    }
-}
-
 fn fetch_pixel_vs_frame(data: &Value, shiny: bool) -> Vec<(DynamicImage, u64)> {
     let url = if shiny {
         data["shiny_sprite"].as_str().filter(|s| !s.is_empty())
@@ -1037,7 +1048,7 @@ fn fetch_pixel_vs_frame(data: &Value, shiny: bool) -> Vec<(DynamicImage, u64)> {
             .or_else(|| data["hd_artwork"].as_str())
             .unwrap_or("")
     };
-    if let Some(bytes) = fetch_bytes(url) {
+    if let Some(bytes) = fetch_cached_bytes(url) {
         if let Ok(img) = image::load_from_memory(&bytes) {
             let (w, h) = img.dimensions();
             let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
@@ -1051,55 +1062,30 @@ fn fetch_pixel_vs_frame(data: &Value, shiny: bool) -> Vec<(DynamicImage, u64)> {
     fetch_animated_form_frames(data, false, shiny, 1)
 }
 
-fn bake_proportional_frames(
-    raw1: &[(DynamicImage, u64)], h1: f32,
-    raw2: &[(DynamicImage, u64)], h2: f32,
-    usable_w: usize, max_rows: usize, max_upscale: f32,
-) -> (Vec<(usize, Vec<String>, u64)>, Vec<(usize, Vec<String>, u64)>) {
-    let max_px_h = (max_rows.max(3) * 2) as f32;
-    let (v1, v2) = (visual_scale(h1), visual_scale(h2));
-    let ref_v = v1.max(v2).max(0.95);
-    let (f1, f2) = ((v1 / ref_v).clamp(0.55, 1.0), (v2 / ref_v).clamp(0.55, 1.0));
-
-    let aspect = |r: &[(DynamicImage, u64)]| -> f32 {
-        r.first().map(|(im, _)| { let (w, h) = im.dimensions(); (w.max(1) as f32 / h.max(1) as f32).clamp(0.55, 2.0) }).unwrap_or(1.0)
-    };
-    let (w1_want, w2_want) = ((max_px_h * f1 * aspect(raw1)).max(6.0), (max_px_h * f2 * aspect(raw2)).max(6.0));
-    let (total, uw) = ((w1_want + w2_want).max(1.0), usable_w.max(12) as f32);
-    let (mw1, mw2) = if total <= uw {
-        (w1_want.ceil() as u32, w2_want.ceil() as u32)
-    } else {
-        let r = uw / total;
-        ((w1_want * r).floor().max(6.0) as u32, (w2_want * r).floor().max(6.0) as u32)
-    };
-    let mh_cap = (max_rows as u32) * 2;
-    let mh1 = ((((max_px_h * f1).round() as u32 + 1) / 2) * 2).clamp(6, mh_cap);
-    let mh2 = ((((max_px_h * f2).round() as u32 + 1) / 2) * 2).clamp(6, mh_cap);
-
-    let bake = |raw: &[(DynamicImage, u64)], mw: u32, mh: u32| -> Vec<(usize, Vec<String>, u64)> {
-        if raw.is_empty() { return vec![(6, vec!["[Art]".into()], 160)]; }
-        let (rw, rh) = raw[0].0.dimensions();
-        let (fw, fh) = if rw <= mw && rh <= mh {
-            let k = (mw / rw.max(1)).min(mh / rh.max(1)).max(1);
-            let sc_k = (k as f32).min(max_upscale).max(1.0);
-            (((rw as f32 * sc_k).round() as u32).clamp(4, mw), ((((rh as f32 * sc_k).round() as u32 + 1) / 2) * 2).clamp(4, mh))
-        } else {
-            let sc = (mw as f32 / rw.max(1) as f32).min(mh as f32 / rh.max(1) as f32);
-            (((rw as f32 * sc).round() as u32).clamp(4, mw), ((((rh as f32 * sc).round() as u32 + 1) / 2) * 2).clamp(4, mh))
-        };
-        raw.iter().map(|(im, d)| {
-            let (sw, rows) = render_image_halfblock(&scale_hb_sprite(im, fw, fh), false);
-            (sw, rows, *d)
-        }).collect()
-    };
-    (bake(raw1, mw1, mh1), bake(raw2, mw2, mh2))
+fn bake_vs_quad_frames(
+    frames: &[(DynamicImage, u64)], slot_cols: usize, max_rows: usize, height_m: f32, tint: SpriteTint,
+) -> Vec<(usize, Vec<String>, u64)> {
+    if frames.is_empty() { return vec![(6, vec!["[Art]".into()], 160)]; }
+    let max_px_w = (slot_cols.max(6) * 2) as u32;
+    let max_px_h = (max_rows.max(3) * 2) as u32;
+    let (rw, rh) = frames[0].0.dimensions();
+    let (bw, bh) = fit_visual_box(rw, rh, max_px_w, max_px_h, height_m);
+    let fw = (((bw + 1) / 2) * 2).clamp(4, max_px_w);
+    let fh = (((bh + 1) / 2) * 2).clamp(4, max_px_h);
+    frames.iter().enumerate().map(|(fi, (im, d))| {
+        let src = if tint == SpriteTint::None { im.clone() } else { tint_image(im, tint, (fi / 3) as u8) };
+        let (sw, rows) = render_image_quadrant(&resize_pixel_crisp(&src, fw, fh), false);
+        (sw, rows, *d)
+    }).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bake_fighter_gfx(
     frames: &[(DynamicImage, u64)],
     slot_w: usize,
     arena_h: usize,
-    h_frac: f32,
+    height_m: f32,
+    tint: SpriteTint,
     is_kitty: bool,
     is_sixel: bool,
     kitty_id: u32,
@@ -1108,8 +1094,8 @@ fn bake_fighter_gfx(
     let safe_cols = slot_w.saturating_sub(2).max(6);
     let safe_rows = arena_h.max(4);
     let (cell_w, cell_h): (u32, u32) = if is_kitty { (10, 20) } else { (8, 16) };
-    let max_px_w = (safe_cols as u32) * cell_w;
-    let max_px_h = (((safe_rows as f32) * (cell_h as f32) * h_frac).round() as u32).clamp(36, (safe_rows as u32) * cell_h);
+    let (sw0, sh0) = frames[0].0.dimensions();
+    let (max_px_w, max_px_h) = fit_visual_box(sw0, sh0, (safe_cols as u32) * cell_w, (safe_rows as u32) * cell_h, height_m);
 
     let first_r = scale_pixel_art_for_gfx(&frames[0].0, max_px_w, max_px_h);
     let (rw, rh) = first_r.dimensions();
@@ -1118,10 +1104,11 @@ fn bake_fighter_gfx(
     let bg: Rgb = if env::var("WT_SESSION").is_ok() { (12, 12, 12) } else { (0, 0, 0) };
 
     let encoded: Vec<(String, u64)> = thread::scope(|s| {
-        let hs: Vec<_> = frames.iter().map(|(im, delay)| {
+        let hs: Vec<_> = frames.iter().enumerate().map(|(fi, (im, delay))| {
             let d = *delay;
             s.spawn(move || {
-                let mut resized = scale_pixel_art_for_gfx(im, max_px_w, max_px_h);
+                let tinted = if tint == SpriteTint::None { im.clone() } else { tint_image(im, tint, (fi / 3) as u8) };
+                let mut resized = scale_pixel_art_for_gfx(&tinted, max_px_w, max_px_h);
                 if resized.width() != rw || resized.height() != rh {
                     resized = DynamicImage::ImageRgba8(resized).resize_exact(rw, rh, FilterType::Nearest).to_rgba8();
                 }
@@ -1169,11 +1156,16 @@ fn build_telemetry_rows(
     s2.hp = hp2; s2.status = st2; s2.item = it2; s2.stages = stg2; s2.terastallized = tera2;
 
     let (sp1, sp2) = (eff_speed(&s1, field.p1, field), eff_speed(&s2, field.p2, field));
+    let wp = vs_win_probability(&s1, &s2, field);
+    let wp_bw = tel_cw.saturating_sub(14).clamp(6, 18);
+    let wp_fill = ((wp as usize * wp_bw + 50) / 100).min(wp_bw);
+    let wp_bar = format!("{}{}", "█".repeat(wp_fill).truecolor(f1.color.0, f1.color.1, f1.color.2), "█".repeat(wp_bw - wp_fill).truecolor(f2.color.0, f2.color.1, f2.color.2));
+    let wp_vis = 9 + wp_bw;
+
     let mut rows: Vec<PaneRow> = Vec::new();
     rows.push(PaneRow::Text(center_str("PRO VS TELEMETRY HUD", tel_cw).truecolor(80, 240, 255).bold().to_string()));
     rows.push(PaneRow::Sep);
-
-    rows.push(PaneRow::Text(pad_right("FIELD & SPEED MATRIX", tel_cw).truecolor(255, 215, 70).bold().to_string()));
+    rows.push(PaneRow::Text(format!("P1 {} {:>3}%{}", wp_bar, wp, " ".repeat(tel_cw.saturating_sub(wp_vis)))));
     rows.push(PaneRow::Text(pad_right(&format!("WTH: {}  TRN: {}", field.weather.tag(), field.terrain.tag()), tel_cw).truecolor(130, 225, 255).to_string()));
     if field.trick_room > 0 {
         rows.push(PaneRow::Text(pad_right(&format!("TRICK ROOM ({}t) — Slow First", field.trick_room), tel_cw).truecolor(255, 165, 235).bold().to_string()));
@@ -1242,6 +1234,25 @@ fn build_telemetry_rows(
     rows
 }
 
+fn render_vs_hp_timeline(points: &[(u8, u8)], c1: Rgb, c2: Rgb, cw: usize) -> Vec<(String, usize)> {
+    if points.is_empty() { return vec![]; }
+    let spark = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let max_pts = cw.saturating_sub(15).clamp(8, 36);
+    let step = (points.len() / max_pts).max(1);
+    let sampled: Vec<(u8, u8)> = points.iter().step_by(step).copied().take(max_pts).collect();
+    let (mut s1, mut s2) = (String::new(), String::new());
+    for (a, b) in &sampled {
+        s1.push(spark[((*a as usize) * 7 / 100).min(7)]);
+        s2.push(spark[((*b as usize) * 7 / 100).min(7)]);
+    }
+    let (l1, l2) = sampled.last().copied().unwrap_or((0, 0));
+    let vis = 7 + sampled.len() + 7;
+    vec![
+        (format!("P1 HP: {} ({:>3}%)", s1.truecolor(c1.0, c1.1, c1.2).bold(), l1), vis),
+        (format!("P2 HP: {} ({:>3}%)", s2.truecolor(c2.0, c2.1, c2.2).bold(), l2), vis),
+    ]
+}
+
 fn show_vs_celebration(out: &mut io::Stdout, f1: &VsFighter, f2: &VsFighter, winner: &str, an: &VsAnalytics, turns: u32) -> CelebAction {
     let start = Instant::now();
     let is_draw = winner == "DRAW";
@@ -1252,7 +1263,7 @@ fn show_vs_celebration(out: &mut io::Stdout, f1: &VsFighter, f2: &VsFighter, win
         let w = tw.saturating_sub(4).clamp(48, 92).min(tw);
         let cw = w.saturating_sub(4);
         let col0 = tw.saturating_sub(w) / 2 + 1;
-        let row0 = th.saturating_sub(17) / 2 + 1;
+        let row0 = th.saturating_sub(20) / 2 + 1;
         let pulse = ((start.elapsed().as_millis() / 320) % 2) == 0;
         let bcol: Rgb = if is_draw {
             if pulse { (140, 210, 255) } else { (190, 140, 255) }
@@ -1296,22 +1307,33 @@ fn show_vs_celebration(out: &mut io::Stdout, f1: &VsFighter, f2: &VsFighter, win
         let tr_l = format!("TERASTALLIZED — {}: {}  |  {}: {}", f1.name, if an.p1_tera { "YES ★" } else { "NO" }, f2.name, if an.p2_tera { "YES ★" } else { "NO" });
         push_r(&mut buf, &mut r, format!("{} {} {}", bv, center_str(&tr_l, cw).truecolor(255, 145, 235), bv));
 
+        if !an.hp_timeline.is_empty() {
+            push_r(&mut buf, &mut r, format!("├{}┤", "─".repeat(w - 2)).truecolor(bcol.0, bcol.1, bcol.2).to_string());
+            for (gl, vis) in render_vs_hp_timeline(&an.hp_timeline, f1.color, f2.color, cw) {
+                let lp = cw.saturating_sub(vis) / 2;
+                let rp = cw.saturating_sub(vis + lp);
+                push_r(&mut buf, &mut r, format!("{} {}{}{} {}", bv, " ".repeat(lp), gl, " ".repeat(rp), bv));
+            }
+        }
+
         push_r(&mut buf, &mut r, format!("├{}┤", "─".repeat(w - 2)).truecolor(bcol.0, bcol.1, bcol.2).to_string());
-        push_r(&mut buf, &mut r, format!("{} {} {}", bv, center_str("[R] Replay Duel   [L] Inspect Arena & Log   [ENTER / Q] Exit to Transcript", cw).truecolor(185, 215, 240).bold(), bv));
+        push_r(&mut buf, &mut r, format!("{} {} {}", bv, center_str("[R] Replay   [L] Inspect Arena/Log   [ENTER / Q / Tap] Exit", cw).truecolor(185, 215, 240).bold(), bv));
         push_r(&mut buf, &mut r, format!("╰{}╯", "─".repeat(w - 2)).truecolor(bcol.0, bcol.1, bcol.2).to_string());
         buf.push_str("\x1b[?2026l");
         let _ = out.write_all(buf.as_bytes());
         let _ = out.flush();
 
         if event::poll(Duration::from_millis(80)).unwrap_or(false) {
-            if let Ok(Event::Key(k)) = event::read() {
-                if k.kind == KeyEventKind::Press {
-                    match k.code {
+            if let Ok(ev) = event::read() {
+                match ev {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => match k.code {
                         KeyCode::Char('r') | KeyCode::Char('R') => return CelebAction::Replay,
                         KeyCode::Char('l') | KeyCode::Char('L') => return CelebAction::Inspect,
                         KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => return CelebAction::Quit,
                         _ => {}
-                    }
+                    },
+                    Event::Mouse(me) if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) => return CelebAction::Quit,
+                    _ => {}
                 }
             }
         }
@@ -1319,7 +1341,7 @@ fn show_vs_celebration(out: &mut io::Stdout, f1: &VsFighter, f2: &VsFighter, win
 }
 
 #[allow(clippy::too_many_arguments)]
-fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, steps: &[VsStep], winner: &str, analytics: &VsAnalytics, auto_loop: bool, shiny: bool) {
+fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, steps: &[VsStep], winner: &str, analytics: &VsAnalytics, auto_loop: bool, shiny: bool, play_audio: bool) {
     let (raw1, raw2) = thread::scope(|s| {
         let h1 = s.spawn(|| fetch_animated_form_frames(d1, false, shiny, 36));
         let h2 = s.spawn(|| fetch_animated_form_frames(d2, false, shiny, 36));
@@ -1332,10 +1354,10 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
     let gold = (255, 215, 70);
 
     let mut track = auto_select_track(&f1.types, 5, true, false);
-    let mut bgm = BgmPlayer::start(track, true);
+    let mut bgm = BgmPlayer::start(track, !play_audio);
 
-    let mut cache_dims = (0usize, 0usize);
-    let (mut hb1_frames, mut hb2_frames) = (Vec::new(), Vec::new());
+    let mut cache_key = (0usize, 0usize, SpriteTint::None, SpriteTint::None);
+    let (mut q1_frames, mut q2_frames): (Vec<(usize, Vec<String>, u64)>, Vec<(usize, Vec<String>, u64)>) = (Vec::new(), Vec::new());
     let (mut gfx1_frames, mut gfx2_frames): (Vec<(String, u64)>, Vec<(String, u64)>) = (Vec::new(), Vec::new());
     let (mut uc1, mut ur1, mut uc2, mut ur2) = (1usize, 1usize, 1usize, 1usize);
 
@@ -1350,11 +1372,13 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
     let mut scroll_offset: usize = 0;
     let mut auto_follow = true;
     let mut phase_timer = Instant::now();
+    let mut sfx_played_key: (usize, usize) = (usize::MAX, usize::MAX);
 
     let (mut f1_idx, mut f2_idx) = (0usize, 0usize);
     let (mut next_f1, mut next_f2) = (Instant::now(), Instant::now());
     let mut prev_p1_pose = (false, 0usize);
     let mut prev_p2_pose = (false, 0usize);
+    let mut prev_shake: i32 = 0;
     let mut ui_dirty = true;
     let mut full_clear = true;
     let mut p1_dirty = true;
@@ -1366,7 +1390,7 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         let now = Instant::now();
 
         if !paused && !finished {
-            let base_ms: u64 = if phase == 4 { 360 } else if phase == 6 { 980 } else { 200 };
+            let base_ms: u64 = if phase == 4 { 340 } else if phase == 6 { 940 } else { 195 };
             let target_ms = (base_ms as f32 / speeds[spd_i]).round().max(60.0) as u64;
             if phase_timer.elapsed() >= Duration::from_millis(target_ms) {
                 phase_timer = now;
@@ -1394,7 +1418,7 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                     CelebAction::Replay => {
                         step_idx = 0; phase = 0; finished = steps.is_empty(); celebration_shown = false; finish_at = None;
                         paused = false; auto_follow = true; scroll_offset = 0; phase_timer = Instant::now();
-                        full_clear = true; ui_dirty = true;
+                        sfx_played_key = (usize::MAX, usize::MAX); full_clear = true; ui_dirty = true;
                     }
                     CelebAction::Inspect => { full_clear = true; ui_dirty = true; }
                     CelebAction::Quit => break,
@@ -1404,6 +1428,31 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                 win_flash = !win_flash;
                 last_win_flash = now;
                 ui_dirty = true;
+            }
+        }
+
+        if !finished && !paused {
+            if let Some(cur) = steps.get(step_idx) {
+                if phase == 5 && sfx_played_key != (step_idx, 5) {
+                    sfx_played_key = (step_idx, 5);
+                    let muted = bgm.is_muted();
+                    if cur.is_tera {
+                        play_sfx(SfxKind::Tera, muted);
+                    } else if cur.is_status {
+                        play_sfx(SfxKind::Status, muted);
+                    } else if cur.dmg > 0 {
+                        let kind = if cur.crit { SfxKind::Crit }
+                            else if cur.eff >= 1.9 { SfxKind::HitSuper }
+                            else if cur.eff <= 0.51 { SfxKind::HitResist }
+                            else { SfxKind::HitNormal };
+                        play_sfx(kind, muted);
+                        if cur.hp1_after == 0 || cur.hp2_after == 0 {
+                            play_sfx(SfxKind::Faint, muted);
+                        }
+                    } else {
+                        play_sfx(SfxKind::HitResist, muted);
+                    }
+                }
             }
         }
 
@@ -1433,6 +1482,7 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                             KeyCode::Char('r') | KeyCode::Char('R') => {
                                 step_idx = 0; phase = 0; finished = steps.is_empty(); celebration_shown = false; finish_at = None;
                                 paused = false; auto_follow = true; scroll_offset = 0; phase_timer = Instant::now();
+                                sfx_played_key = (usize::MAX, usize::MAX);
                             }
                             KeyCode::Char('v') | KeyCode::Char('V') => {
                                 let total_turns = steps.last().map(|s| s.turn).unwrap_or(1);
@@ -1440,7 +1490,7 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                                     CelebAction::Replay => {
                                         step_idx = 0; phase = 0; finished = steps.is_empty(); celebration_shown = false; finish_at = None;
                                         paused = false; auto_follow = true; scroll_offset = 0; phase_timer = Instant::now();
-                                        full_clear = true;
+                                        sfx_played_key = (usize::MAX, usize::MAX); full_clear = true;
                                     }
                                     CelebAction::Inspect => { full_clear = true; }
                                     CelebAction::Quit => break,
@@ -1459,7 +1509,26 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                         }
                         ui_dirty = true;
                     }
-                    Event::Resize(_, _) => { cache_dims = (0, 0); ui_dirty = true; full_clear = true; }
+                    Event::Mouse(me) if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) => {
+                        let (tw_m, _) = term_dims();
+                        let third = (tw_m / 3).max(1);
+                        let mx = me.column as usize;
+                        if mx < third {
+                            if !steps.is_empty() { finished = false; step_idx = step_idx.saturating_sub(1); phase = 5; phase_timer = Instant::now(); }
+                        } else if mx >= third * 2 {
+                            if !steps.is_empty() {
+                                if finished { finished = false; step_idx = 0; phase = 5; }
+                                else if step_idx + 1 < steps.len() { step_idx += 1; phase = 5; }
+                                else { finished = true; phase = 6; }
+                                phase_timer = Instant::now();
+                            }
+                        } else {
+                            paused = !paused;
+                            phase_timer = Instant::now();
+                        }
+                        ui_dirty = true;
+                    }
+                    Event::Resize(_, _) => { cache_key = (0, 0, SpriteTint::None, SpriteTint::None); ui_dirty = true; full_clear = true; }
                     _ => {}
                 }
             }
@@ -1480,43 +1549,6 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         let cw = left_in.saturating_sub(2).max(16);
         let is_wide = cw >= 78;
         let is_big = cw >= 108 && th >= 32;
-        let margin = if is_micro { String::new() } else { " ".repeat(if tw > total_w + 1 { (tw - total_w) / 2 } else { 0 }) };
-        let col0 = margin.len() + 1;
-
-        let log_view_rows: usize = if is_micro { 2 } else if is_big { 8 } else if th >= 34 { 6 } else if th >= 26 { 4 } else { 3 };
-        let hud_overhead: usize = if is_wide { 12 } else { 11 };
-        let max_sp_rows: usize = if is_big { th.saturating_sub(hud_overhead + log_view_rows).clamp(8, 24) }
-            else if is_wide { th.saturating_sub(hud_overhead + log_view_rows).clamp(6, 18) }
-            else if is_micro { th.saturating_sub(9 + log_view_rows).clamp(3, 6) }
-            else { th.saturating_sub(11 + log_view_rows).clamp(5, 14) };
-
-        let vs_w_gfx = if cw >= 60 { 15 } else if cw >= 42 { 11 } else if cw >= 28 { 6 } else { 2 };
-        let slot_w_gfx = cw.saturating_sub(vs_w_gfx + 2) / 2;
-        let use_gfx = gfx_proto.is_some() && !is_micro && slot_w_gfx >= 12 && max_sp_rows >= 5;
-
-        if cache_dims != (tw, th) {
-            cache_dims = (tw, th);
-            if use_gfx {
-                let (is_kitty, is_sixel) = gfx_proto.unwrap();
-                let (v1, v2) = (visual_scale(f1.height_m), visual_scale(f2.height_m));
-                let ref_v = v1.max(v2).max(0.95);
-                let (hf1, hf2) = ((v1 / ref_v).clamp(0.60, 1.0), (v2 / ref_v).clamp(0.60, 1.0));
-                let ((c1, r1, g1), (c2, r2, g2)) = thread::scope(|s| {
-                    let j1 = s.spawn(|| bake_fighter_gfx(&raw1, slot_w_gfx, max_sp_rows, hf1, is_kitty, is_sixel, 78));
-                    let j2 = s.spawn(|| bake_fighter_gfx(&raw2, slot_w_gfx, max_sp_rows, hf2, is_kitty, is_sixel, 79));
-                    (j1.join().unwrap(), j2.join().unwrap())
-                });
-                uc1 = c1; ur1 = r1; gfx1_frames = g1;
-                uc2 = c2; ur2 = r2; gfx2_frames = g2;
-            } else {
-                let vs_reserve: usize = if is_big { 19 } else if is_wide { 15 } else if is_micro { 4 } else { 12 };
-                let max_upscale: f32 = if is_big { 2.5 } else if is_wide { 1.85 } else { 1.15 };
-                (hb1_frames, hb2_frames) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, cw.saturating_sub(vs_reserve), max_sp_rows, max_upscale);
-            }
-            f1_idx = 0; f2_idx = 0;
-            next_f1 = now; next_f2 = now;
-            full_clear = true; ui_dirty = true; p1_dirty = true; p2_dirty = true;
-        }
 
         let (hp1, hp2, st1, st2, it1, it2, stg1, stg2, tera1, tera2, field, logged_count) = if steps.is_empty() {
             (f1.max_hp, f2.max_hp, VsStatus::None, VsStatus::None, f1.item, f2.item, [0; 5], [0; 5], false, false, FieldState::default(), 0)
@@ -1528,6 +1560,59 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
             if phase >= 5 { (cur.hp1_after, cur.hp2_after, cur.st1, cur.st2, cur.it1, cur.it2, cur.stg1, cur.stg2, cur.tera1, cur.tera2, cur.field, step_idx + 1) }
             else { (cur.hp1_before, cur.hp2_before, cur.st1, cur.st2, cur.it1, cur.it2, cur.stg1, cur.stg2, cur.tera1, cur.tera2, cur.field, step_idx + 1) }
         };
+
+        let shake_dx: i32 = if !finished && !paused && phase == 5 {
+            if let Some(cur) = steps.get(step_idx) {
+                if cur.dmg > 0 && (cur.crit || cur.eff >= 3.9) {
+                    let ms = phase_timer.elapsed().as_millis();
+                    if ms < 55 { -2 } else if ms < 110 { 2 } else if ms < 165 { -1 } else { 0 }
+                } else { 0 }
+            } else { 0 }
+        } else { 0 };
+        if shake_dx != prev_shake {
+            prev_shake = shake_dx;
+            full_clear = true;
+            ui_dirty = true;
+        }
+
+        let base_col0 = (if is_micro { 0 } else if tw > total_w + 1 { (tw - total_w) / 2 } else { 0 } + 1) as i32;
+        let max_col0 = (tw.saturating_sub(total_w) + 1).max(1) as i32;
+        let col0 = (base_col0 + shake_dx).clamp(1, max_col0) as usize;
+
+        let log_view_rows: usize = if is_micro { 2 } else if is_big { 8 } else if th >= 34 { 6 } else if th >= 26 { 4 } else { 3 };
+        let hud_overhead: usize = if is_wide { 12 } else { 11 };
+        let max_sp_rows: usize = if is_big { th.saturating_sub(hud_overhead + log_view_rows).clamp(8, 24) }
+            else if is_wide { th.saturating_sub(hud_overhead + log_view_rows).clamp(6, 18) }
+            else if is_micro { th.saturating_sub(9 + log_view_rows).clamp(3, 6) }
+            else { th.saturating_sub(11 + log_view_rows).clamp(5, 14) };
+
+        let vs_w_slot = if cw >= 60 { 15 } else if cw >= 42 { 11 } else if cw >= 28 { 6 } else { 2 };
+        let slot_w = cw.saturating_sub(vs_w_slot + 2) / 2;
+        let use_gfx = gfx_proto.is_some() && !is_micro && slot_w >= 12 && max_sp_rows >= 5;
+
+        let (t1, t2) = (state_tint(st1, tera1), state_tint(st2, tera2));
+        let cur_key = (tw, th, t1, t2);
+        if cache_key != cur_key {
+            let dims_changed = cache_key.0 != tw || cache_key.1 != th;
+            cache_key = cur_key;
+            if use_gfx {
+                let (is_kitty, is_sixel) = gfx_proto.unwrap();
+                let ((c1, r1, g1), (c2, r2, g2)) = thread::scope(|s| {
+                    let j1 = s.spawn(|| bake_fighter_gfx(&raw1, slot_w, max_sp_rows, f1.height_m, t1, is_kitty, is_sixel, 78));
+                    let j2 = s.spawn(|| bake_fighter_gfx(&raw2, slot_w, max_sp_rows, f2.height_m, t2, is_kitty, is_sixel, 79));
+                    (j1.join().unwrap(), j2.join().unwrap())
+                });
+                uc1 = c1; ur1 = r1; gfx1_frames = g1;
+                uc2 = c2; ur2 = r2; gfx2_frames = g2;
+            } else {
+                let q_slot = slot_w.max(6);
+                q1_frames = bake_vs_quad_frames(&raw1, q_slot, max_sp_rows, f1.height_m, t1);
+                q2_frames = bake_vs_quad_frames(&raw2, q_slot, max_sp_rows, f2.height_m, t2);
+            }
+            if dims_changed { f1_idx = 0; f2_idx = 0; full_clear = true; }
+            next_f1 = now; next_f2 = now;
+            ui_dirty = true; p1_dirty = true; p2_dirty = true;
+        }
 
         let (hide1, hide2, sh1, sh2) = if finished || steps.is_empty() {
             (hp1 == 0, hp2 == 0, 0usize, 0usize)
@@ -1545,24 +1630,24 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         let p2_pose = (hide2, sh2);
         let p1_pose_changed = p1_pose != prev_p1_pose;
         let p2_pose_changed = p2_pose != prev_p2_pose;
-        if p1_pose_changed { prev_p1_pose = p1_pose; p1_dirty = true; }
-        if p2_pose_changed { prev_p2_pose = p2_pose; p2_dirty = true; }
+        if p1_pose_changed { prev_p1_pose = p1_pose; p1_dirty = true; if !use_gfx { ui_dirty = true; } }
+        if p2_pose_changed { prev_p2_pose = p2_pose; p2_dirty = true; if !use_gfx { ui_dirty = true; } }
 
         if now >= next_f1 {
-            let len = if use_gfx { gfx1_frames.len() } else { hb1_frames.len() };
+            let len = if use_gfx { gfx1_frames.len() } else { q1_frames.len() };
             if len > 1 && !hide1 {
                 f1_idx = (f1_idx + 1) % len;
-                let d = if use_gfx { gfx1_frames[f1_idx].1 } else { hb1_frames[f1_idx].2 };
+                let d = if use_gfx { gfx1_frames[f1_idx].1 } else { q1_frames[f1_idx].2 };
                 next_f1 = now + Duration::from_millis(d.clamp(40, 220));
                 p1_dirty = true;
                 if !use_gfx { ui_dirty = true; }
             } else { next_f1 = now + Duration::from_millis(120); }
         }
         if now >= next_f2 {
-            let len = if use_gfx { gfx2_frames.len() } else { hb2_frames.len() };
+            let len = if use_gfx { gfx2_frames.len() } else { q2_frames.len() };
             if len > 1 && !hide2 {
                 f2_idx = (f2_idx + 1) % len;
-                let d = if use_gfx { gfx2_frames[f2_idx].1 } else { hb2_frames[f2_idx].2 };
+                let d = if use_gfx { gfx2_frames[f2_idx].1 } else { q2_frames[f2_idx].2 };
                 next_f2 = now + Duration::from_millis(d.clamp(40, 220));
                 p2_dirty = true;
                 if !use_gfx { ui_dirty = true; }
@@ -1576,8 +1661,8 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         let arena_h = if use_gfx {
             max_sp_rows
         } else {
-            let l1_h = hb1_frames.get(f1_idx % hb1_frames.len().max(1)).map(|(_, l, _)| l.len()).unwrap_or(3);
-            let l2_h = hb2_frames.get(f2_idx % hb2_frames.len().max(1)).map(|(_, l, _)| l.len()).unwrap_or(3);
+            let l1_h = q1_frames.get(f1_idx % q1_frames.len().max(1)).map(|(_, l, _)| l.len()).unwrap_or(3);
+            let l2_h = q2_frames.get(f2_idx % q2_frames.len().max(1)).map(|(_, l, _)| l.len()).unwrap_or(3);
             l1_h.max(l2_h).max(3).min(max_sp_rows)
         };
 
@@ -1589,10 +1674,10 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         }
 
         let (vs_w, vs_rows) = if use_gfx {
-            vs_emblem(vs_w_gfx + 2, arena_h)
+            vs_emblem(vs_w_slot + 2, arena_h)
         } else {
-            let w1 = hb1_frames.get(f1_idx % hb1_frames.len().max(1)).map(|(w, _, _)| *w).unwrap_or(6);
-            let w2 = hb2_frames.get(f2_idx % hb2_frames.len().max(1)).map(|(w, _, _)| *w).unwrap_or(6);
+            let w1 = q1_frames.get(f1_idx % q1_frames.len().max(1)).map(|(w, _, _)| *w).unwrap_or(6);
+            let w2 = q2_frames.get(f2_idx % q2_frames.len().max(1)).map(|(w, _, _)| *w).unwrap_or(6);
             let avail_mid = cw.saturating_sub(w1 + w2 + 2);
             if w1 + w2 + 2 > cw { (0, vec![]) }
             else if avail_mid < 6 { (2, vec!["VS"]) }
@@ -1644,17 +1729,17 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
             if use_gfx {
                 for _ in 0..arena_h { left_rows.push(PaneRow::Text(String::new())); }
             } else {
-                let (w1, l1, _) = &hb1_frames[f1_idx % hb1_frames.len().max(1)];
-                let (w2, l2, _) = &hb2_frames[f2_idx % hb2_frames.len().max(1)];
+                let (w1, l1, _) = &q1_frames[f1_idx % q1_frames.len().max(1)];
+                let (w2, l2, _) = &q2_frames[f2_idx % q2_frames.len().max(1)];
                 let avail = cw.saturating_sub(*w1 + *w2 + vs_w);
                 let left_m = (avail / 4 + sh1).min(avail);
                 let right_m = (avail / 4 + sh2).min(avail.saturating_sub(left_m));
                 let mid_tot = avail.saturating_sub(left_m + right_m);
                 let (m1, m2, vs_top) = (mid_tot / 2, mid_tot - mid_tot / 2, arena_h.saturating_sub(vs_rows.len()) / 2);
                 for r in 0..arena_h {
-                    let (t1, t2) = (arena_h.saturating_sub(l1.len()), arena_h.saturating_sub(l2.len()));
-                    let s1 = if hide1 || r < t1 { " ".repeat(*w1) } else { l1[r - t1].clone() };
-                    let s2 = if hide2 || r < t2 { " ".repeat(*w2) } else { l2[r - t2].clone() };
+                    let (t1_r, t2_r) = (arena_h.saturating_sub(l1.len()), arena_h.saturating_sub(l2.len()));
+                    let s1 = if hide1 || r < t1_r { " ".repeat(*w1) } else { l1[r - t1_r].clone() };
+                    let s2 = if hide2 || r < t2_r { " ".repeat(*w2) } else { l2[r - t2_r].clone() };
                     let mid = if vs_w > 0 && r >= vs_top && r < vs_top + vs_rows.len() {
                         vs_rows[r - vs_top].truecolor(gold.0, gold.1, gold.2).bold().to_string()
                     } else { " ".repeat(vs_w) };
@@ -1667,7 +1752,7 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
                 (center_str(&format!("★ WINNER: {} ({} turns) — Press [V] for Trophy Console ★", winner, steps.last().map(|s| s.turn).unwrap_or(1)), cw), col)
             } else if let Some(cur) = steps.get(step_idx) {
                 let txt = if phase < 5 { fx_projectile(&cur.move_name, &cur.move_type, cur.is_status, cur.p1_attacks, phase, cw) }
-                    else if cur.dmg > 0 { center_str(&format!("✖  -{} HP!  ✖", cur.dmg), cw) }
+                    else if cur.dmg > 0 { center_str(&format!("✖  -{} HP!{}  ✖", cur.dmg, if cur.crit { " CRIT!" } else { "" }), cw) }
                     else { center_str("✦ EFFECT ✦", cw) };
                 let c = if phase >= 5 && cur.dmg > 0 { (255, 95, 95) } else { type_rgb(&cur.move_type) };
                 (txt, c)
@@ -1791,17 +1876,17 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
         if use_gfx {
             let (is_kitty, _) = gfx_proto.unwrap();
             let p1_slot_col = col0 + 2;
-            let p2_slot_col = col0 + 2 + cw.saturating_sub(slot_w_gfx);
+            let p2_slot_col = col0 + 2 + cw.saturating_sub(slot_w);
 
             if p1_dirty {
                 if p1_pose_changed && !full_clear {
                     if is_kitty { buf.push_str("\x1b_Ga=d,d=i,i=78,q=2\x1b\\"); }
-                    let blanks = " ".repeat(slot_w_gfx);
+                    let blanks = " ".repeat(slot_w);
                     for ar in 0..arena_h { buf.push_str(&format!("\x1b[{};{}H{}", arena_start_row + ar, p1_slot_col, blanks)); }
                 }
                 if !hide1 && !gfx1_frames.is_empty() {
-                    let base_x = p1_slot_col + slot_w_gfx.saturating_sub(uc1) / 2;
-                    let p1_x = (base_x + sh1).min(p1_slot_col + slot_w_gfx.saturating_sub(uc1));
+                    let base_x = p1_slot_col + slot_w.saturating_sub(uc1) / 2;
+                    let p1_x = (base_x + sh1).min(p1_slot_col + slot_w.saturating_sub(uc1));
                     let p1_y = arena_start_row + arena_h.saturating_sub(ur1);
                     let (payload, _) = &gfx1_frames[f1_idx % gfx1_frames.len()];
                     buf.push_str(&format!("\x1b[{};{}H{}", p1_y, p1_x, payload));
@@ -1811,11 +1896,11 @@ fn play_animated_vs(d1: &Value, d2: &Value, f1: &VsFighter, f2: &VsFighter, step
             if p2_dirty {
                 if p2_pose_changed && !full_clear {
                     if is_kitty { buf.push_str("\x1b_Ga=d,d=i,i=79,q=2\x1b\\"); }
-                    let blanks = " ".repeat(slot_w_gfx);
+                    let blanks = " ".repeat(slot_w);
                     for ar in 0..arena_h { buf.push_str(&format!("\x1b[{};{}H{}", arena_start_row + ar, p2_slot_col, blanks)); }
                 }
                 if !hide2 && !gfx2_frames.is_empty() {
-                    let base_x = p2_slot_col + slot_w_gfx.saturating_sub(uc2) / 2;
+                    let base_x = p2_slot_col + slot_w.saturating_sub(uc2) / 2;
                     let p2_x = base_x.saturating_sub(sh2).max(p2_slot_col);
                     let p2_y = arena_start_row + arena_h.saturating_sub(ur2);
                     let (payload, _) = &gfx2_frames[f2_idx % gfx2_frames.len()];
@@ -1938,7 +2023,7 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
     } else { None };
 
     if animate || infinite {
-        play_animated_vs(&d1, &d2, &f1, &f2, &steps, &winner, &analytics, infinite, shiny);
+        play_animated_vs(&d1, &d2, &f1, &f2, &steps, &winner, &analytics, infinite, shiny, play_audio);
         println!("\n  {}", format!("PRO VS BATTLE TRANSCRIPT: {} vs {} (Winner: {})", f1.name, f2.name, winner).truecolor(255, 215, 70).bold());
         for st in &steps { println!("  {}", st.log_text.truecolor(st.col.0, st.col.1, st.col.2)); }
         println!();
@@ -1999,6 +2084,10 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
     let (pct1, pct2) = (((end_hp1 as f32 / f1.max_hp as f32) * 100.0).round() as i32, ((end_hp2 as f32 / f2.max_hp as f32) * 100.0).round() as i32);
     box_lines.push(format!("{}{}", margin, format!("├{}┤", "─".repeat(inner_w)).truecolor(gold.0, gold.1, gold.2)));
     push_wrapped_row(&mut box_lines, &margin, &format!("ANALYTICS: Total Dmg {} vs {} | Biggest Hit: {}'s {} (-{} HP) | Crits {}-{} | SE {}-{}", analytics.p1_dmg, analytics.p2_dmg, analytics.biggest_hit_by, analytics.biggest_hit_move, analytics.biggest_hit_dmg, analytics.p1_crits, analytics.p2_crits, analytics.p1_se, analytics.p2_se), (140, 225, 255), false, cw, gold);
+    for (gl, vis) in render_vs_hp_timeline(&analytics.hp_timeline, f1.color, f2.color, cw) {
+        let rp = cw.saturating_sub(vis);
+        box_lines.push(format!("{}{} {}{} {}", margin, bv, gl, " ".repeat(rp), bv));
+    }
     let hp_w = cw.saturating_sub(24).clamp(6, 42);
     let pad_e = cw.saturating_sub(24 + hp_w);
     box_lines.push(format!("{}{} {} {} {:>3}%{} {}", margin, bv, pad_right(&f1.name, 16).truecolor(f1.color.0, f1.color.1, f1.color.2).bold(), hp_bar(end_hp1, f1.max_hp, hp_w), pct1, " ".repeat(pad_e), bv));
@@ -2028,10 +2117,12 @@ pub fn run_vs_mode(p1_name: &str, p2_name: &str, play_audio: bool, animate: bool
             let h2 = s.spawn(|| fetch_pixel_vs_frame(&d2, shiny));
             (h1.join().unwrap_or_default(), h2.join().unwrap_or_default())
         });
-        let usable_w = if tw >= 120 { (inner_w + 2).saturating_sub(24) } else if tw >= 76 { tw.saturating_sub(20) } else { tw.saturating_sub(6) };
-        let max_sp_h: usize = if th >= 50 { 32 } else if th >= 38 { 26 } else if th >= 28 { 21 } else { 15 };
-        let max_up: f32 = if tw >= 140 && th >= 34 { 3.0 } else if tw >= 100 { 2.0 } else { 1.5 };
-        let (b1, b2) = bake_proportional_frames(&raw1, f1.height_m, &raw2, f2.height_m, usable_w, max_sp_h, max_up);
+        let slot_cols = if tw >= 120 { ((inner_w + 2).saturating_sub(24)) / 2 }
+            else if tw >= 76 { (tw.saturating_sub(20)) / 2 }
+            else { tw.saturating_sub(6) };
+        let max_sp_h: usize = if th >= 50 { 28 } else if th >= 38 { 22 } else if th >= 28 { 18 } else { 14 };
+        let b1 = bake_vs_quad_frames(&raw1, slot_cols.max(12), max_sp_h, f1.height_m, SpriteTint::None);
+        let b2 = bake_vs_quad_frames(&raw2, slot_cols.max(12), max_sp_h, f2.height_m, SpriteTint::None);
         let (sp1, sp2) = (&b1[0], &b2[0]);
         for l in build_vs_sprite_lines(&l1, sp1.0, &sp1.1, f1.color, &l2, sp2.0, &sp2.1, f2.color, tw) {
             println!("{}", l);
