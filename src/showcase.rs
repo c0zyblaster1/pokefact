@@ -3,17 +3,21 @@ use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colored::*;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
+use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value;
 
-use crate::audio::{auto_select_track, BgmPlayer, BgmTrack};
+use crate::audio::{auto_select_track, play_sfx, BgmPlayer, BgmTrack, SfxKind};
 use crate::graphics::{
     bake_gfx_anim_frames, detect_terminal_gfx, encode_sixel_image, fetch_animated_form_frames,
-    fetch_first_image, pixel_sprite_candidates, render_image_halfblock, resize_hq,
-    scale_pixel_art_for_gfx,
+    fetch_first_image, pixel_sprite_candidates, render_image_quadrant, resize_pixel_crisp,
+    scale_pixel_art_for_gfx, standardized_size_factor,
 };
 use crate::{
     center_str, detect_archetype, fetch_pokemon, pad_right, rand_seed, spawn_play_cry, term_dims,
@@ -38,6 +42,7 @@ impl ShowcaseGuard {
         }
         let mut out = io::stdout();
         let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J");
+        let _ = execute!(out, EnableMouseCapture);
         let _ = out.flush();
         Self { used_stty }
     }
@@ -45,6 +50,10 @@ impl ShowcaseGuard {
 
 impl Drop for ShowcaseGuard {
     fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = execute!(out, DisableMouseCapture);
+        let _ = write!(out, "\x1b_Ga=d,d=A\x1b\\\x1b[?25h\x1b[?1049l");
+        let _ = out.flush();
         let _ = disable_raw_mode();
         if self.used_stty {
             #[cfg(unix)]
@@ -53,9 +62,6 @@ impl Drop for ShowcaseGuard {
                 let _ = Command::new("stty").arg("sane").stdin(Stdio::inherit()).stdout(Stdio::null()).stderr(Stdio::null()).status();
             }
         }
-        let mut out = io::stdout();
-        let _ = write!(out, "\x1b_Ga=d,d=A\x1b\\\x1b[?25h\x1b[?1049l");
-        let _ = out.flush();
     }
 }
 
@@ -89,7 +95,7 @@ impl ShowcaseMon {
         let genus = data["genus"].as_str().unwrap_or("").to_string();
         let generation = data["generation"].as_str().unwrap_or("").to_string();
         let category_tag = data["category_tag"].as_str().unwrap_or("").to_string();
-        let height = data["height"].as_f64().unwrap_or(0.0);
+        let height = data["height"].as_f64().unwrap_or(1.0);
         let weight = data["weight"].as_f64().unwrap_or(0.0);
         let types: Vec<String> = data["types"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
         let abilities: Vec<String> = data["abilities"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
@@ -199,6 +205,7 @@ fn load_showcase_mon(query: &str, base_data: Option<&Value>, shiny: bool, want_h
     Some(ShowcaseMon::from_data(patched, shiny, want_hd))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_static_gfx_at(
     out: &mut io::Stdout,
     img: &DynamicImage,
@@ -287,6 +294,7 @@ fn build_lore_feed(lore: &[String], width: usize) -> Vec<String> {
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_info_rows(
     mon: &ShowcaseMon,
     theme: Theme,
@@ -339,21 +347,21 @@ fn build_info_rows(
     rows
 }
 
-fn bake_halfblock_frames(frames: &[(DynamicImage, u64)], max_w: u32, max_px_h: u32) -> Vec<(usize, Vec<String>, u64)> {
+fn bake_quadrant_frames(frames: &[(DynamicImage, u64)], height_m: f32, max_cols: usize, max_rows: usize) -> Vec<(usize, Vec<String>, u64)> {
     let mut out = Vec::new();
+    let max_px_w = (max_cols.max(6) * 2) as u32;
+    let max_px_h = (max_rows.max(4) * 2) as u32;
+    let norm = (standardized_size_factor(height_m) / 1.08).clamp(0.76, 1.0);
+    let eff_w = ((max_px_w as f32 * (0.86 + 0.14 * norm)).round() as u32).clamp(8, max_px_w);
+    let eff_h = ((max_px_h as f32 * (0.86 + 0.14 * norm)).round() as u32).clamp(8, max_px_h);
+
     if let Some((first, _)) = frames.first() {
         let (cw, ch) = first.dimensions();
-        let (fw, fh) = if cw <= max_w && ch <= max_px_h {
-            let k = (max_w / cw.max(1)).min(max_px_h / ch.max(1)).clamp(1, 3);
-            (cw * k, (((ch * k) + 1) / 2) * 2)
-        } else {
-            let sc = (max_w as f32 / cw.max(1) as f32).min(max_px_h as f32 / ch.max(1) as f32);
-            let w = ((cw as f32 * sc).round() as u32).clamp(4, max_w);
-            let raw_h = ((ch as f32 * sc).round() as u32).clamp(4, max_px_h);
-            (w, (((raw_h + 1) / 2) * 2).clamp(4, max_px_h))
-        };
+        let sc = (eff_w as f32 / cw.max(1) as f32).min(eff_h as f32 / ch.max(1) as f32).min(2.0);
+        let fw = ((((cw as f32 * sc).round() as u32 + 1) / 2) * 2).clamp(4, max_px_w);
+        let fh = ((((ch as f32 * sc).round() as u32 + 1) / 2) * 2).clamp(4, max_px_h);
         for (im, d) in frames {
-            let (sw, rows) = render_image_halfblock(&resize_hq(im, fw, fh), false);
+            let (sw, rows) = render_image_quadrant(&resize_pixel_crisp(im, fw, fh), false);
             out.push((sw, rows, *d));
         }
     }
@@ -368,12 +376,27 @@ fn show_loading_banner(out: &mut io::Stdout, label: &str) {
     let _ = out.flush();
 }
 
+enum ScAction {
+    None,
+    Quit,
+    ToggleLore,
+    Cry,
+    Mute,
+    NextTrack,
+    PlayPause,
+    ToggleHd,
+    ToggleShiny,
+    NextForm,
+    PrevForm,
+    RandomMon,
+}
+
 pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool, play_cry: bool, bgm_override: Option<BgmTrack>) {
     let mut cur_query = query.map(String::from).unwrap_or_else(|| ((rand_seed() % 1025) + 1).to_string());
     let gfx_proto = detect_terminal_gfx();
 
     let pb = ProgressBar::new_spinner();
-    pb.set_style(ProgressStyle::default_spinner().template("{spinner:.cyan} Loading animated Showcase for '{msg}'...").unwrap());
+    pb.set_style(ProgressStyle::default_spinner().template("{spinner:.cyan} Loading Showcase for '{msg}'...").unwrap());
     pb.set_message(cur_query.clone());
     pb.enable_steady_tick(Duration::from_millis(80));
     let Some(mut mon) = load_showcase_mon(&cur_query, None, shiny, hd_mode) else {
@@ -391,7 +414,7 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
     let mut out = io::stdout();
 
     let mut track = bgm_override.unwrap_or_else(|| auto_select_track(&mon.types, 0, false, false));
-    let mut bgm = BgmPlayer::start(track, true);
+    let mut bgm = BgmPlayer::start(track, bgm_override.is_none());
     if play_cry { let _ = spawn_play_cry(mon.id, mon.raw_slug.clone(), mon.cry_url.clone()); }
 
     let start = Instant::now();
@@ -402,7 +425,7 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
 
     let mut cache_key = (0usize, 0usize, String::new(), false, false);
     let mut cached_lore: Vec<String> = Vec::new();
-    let mut hb_frames: Vec<(usize, Vec<String>, u64)> = Vec::new();
+    let mut quad_frames: Vec<(usize, Vec<String>, u64)> = Vec::new();
     let mut gfx_frames: Vec<(String, u64)> = Vec::new();
     let mut gfx_uc: usize = 1;
     let mut gfx_ur: usize = 1;
@@ -414,6 +437,10 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
     let mut force_art = true;
     let mut last_ui_draw = Instant::now() - Duration::from_secs(1);
 
+    let mut hit_art_rect = (1usize, 1usize, 40usize, 16usize);
+    let mut hit_footer_row = 20usize;
+    let mut hit_box_cols = (1usize, 80usize);
+
     loop {
         if !lore_paused && last_lore_step.elapsed() >= Duration::from_millis(1850) {
             lore_offset = lore_offset.wrapping_add(1);
@@ -421,142 +448,51 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
             force_ui = true;
         }
 
+        let mut act = ScAction::None;
         if event::poll(Duration::from_millis(16)).unwrap_or(false) {
             if let Ok(ev) = event::read() {
                 match ev {
                     Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                         if (k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')))
                             || matches!(k.code, KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc)
-                        { break; }
-                        match k.code {
-                            KeyCode::Char(' ') => { lore_paused = !lore_paused; force_ui = true; }
-                            KeyCode::Char('c') | KeyCode::Char('C') => {
-                                let _ = spawn_play_cry(mon.id, mon.raw_slug.clone(), mon.cry_url.clone());
+                        { act = ScAction::Quit; }
+                        else {
+                            act = match k.code {
+                                KeyCode::Char(' ') => ScAction::ToggleLore,
+                                KeyCode::Char('c') | KeyCode::Char('C') => ScAction::Cry,
+                                KeyCode::Char('m') | KeyCode::Char('M') => ScAction::Mute,
+                                KeyCode::Char('b') | KeyCode::Char('B') => ScAction::NextTrack,
+                                KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char('a') | KeyCode::Char('A') => ScAction::PlayPause,
+                                KeyCode::Char('h') | KeyCode::Char('H') => ScAction::ToggleHd,
+                                KeyCode::Char('s') | KeyCode::Char('S') => ScAction::ToggleShiny,
+                                KeyCode::Char('f') | KeyCode::Char('F') | KeyCode::Right => ScAction::NextForm,
+                                KeyCode::Left => ScAction::PrevForm,
+                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('r') | KeyCode::Char('R') => ScAction::RandomMon,
+                                _ => ScAction::None,
+                            };
+                        }
+                    }
+                    Event::Mouse(me) if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) => {
+                        let mx = me.column as usize + 1;
+                        let my = me.row as usize + 1;
+                        let (ax, ay, aw, ah) = hit_art_rect;
+                        if my == hit_footer_row && mx >= hit_box_cols.0 && mx <= hit_box_cols.1 {
+                            let span = hit_box_cols.1.saturating_sub(hit_box_cols.0).max(1);
+                            let rel = ((mx - hit_box_cols.0) * 6) / span;
+                            act = match rel {
+                                0 => if forms.len() > 1 { ScAction::NextForm } else { ScAction::ToggleShiny },
+                                1 => ScAction::ToggleShiny,
+                                2 => ScAction::ToggleHd,
+                                3 => ScAction::RandomMon,
+                                4 => ScAction::Mute,
+                                _ => ScAction::Quit,
+                            };
+                        } else if mx >= ax && mx < ax + aw && my >= ay && my < ay + ah {
+                            if mx < ax + aw / 2 {
+                                act = if forms.len() > 1 { ScAction::PrevForm } else { ScAction::ToggleShiny };
+                            } else {
+                                act = if forms.len() > 1 { ScAction::NextForm } else { ScAction::RandomMon };
                             }
-                            KeyCode::Char('m') | KeyCode::Char('M') => {
-                                bgm.toggle_mute();
-                                force_ui = true;
-                            }
-                            KeyCode::Char('b') | KeyCode::Char('B') => {
-                                let was_m = bgm.is_muted();
-                                bgm.stop();
-                                track = track.next();
-                                bgm = BgmPlayer::start(track, was_m);
-                                force_ui = true;
-                            }
-                            KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char('a') | KeyCode::Char('A') => {
-                                if hd_mode {
-                                    hd_mode = false;
-                                    anim_paused = false;
-                                    show_loading_banner(&mut out, &format!("{} animation", mon.name));
-                                    mon.ensure_anim_frames(shiny);
-                                    cache_key = (0, 0, String::new(), false, false);
-                                    frame_idx = 0;
-                                    next_frame_at = Instant::now();
-                                    clear_needed = true;
-                                    force_ui = true;
-                                    force_art = true;
-                                } else {
-                                    anim_paused = !anim_paused;
-                                    next_frame_at = Instant::now();
-                                    force_ui = true;
-                                }
-                            }
-                            KeyCode::Char('h') | KeyCode::Char('H') => {
-                                hd_mode = !hd_mode;
-                                if hd_mode {
-                                    show_loading_banner(&mut out, &format!("{} HD artwork", mon.name));
-                                    mon.ensure_hd_img(shiny);
-                                } else {
-                                    anim_paused = false;
-                                    show_loading_banner(&mut out, &format!("{} animation", mon.name));
-                                    mon.ensure_anim_frames(shiny);
-                                }
-                                cache_key = (0, 0, String::new(), false, false);
-                                frame_idx = 0;
-                                next_frame_at = Instant::now();
-                                clear_needed = true;
-                                force_ui = true;
-                                force_art = true;
-                            }
-                            KeyCode::Char('s') | KeyCode::Char('S') => {
-                                shiny = !shiny;
-                                show_loading_banner(&mut out, &format!("{} {}", mon.name, if shiny { "Shiny" } else { "Normal" }));
-                                if let Some(reloaded) = load_showcase_mon(&cur_query, Some(&base_data), shiny, hd_mode) {
-                                    mon = reloaded;
-                                    cache_key = (0, 0, String::new(), false, false);
-                                    frame_idx = 0;
-                                    next_frame_at = Instant::now();
-                                    clear_needed = true;
-                                    force_ui = true;
-                                    force_art = true;
-                                }
-                            }
-                            KeyCode::Char('f') | KeyCode::Char('F') | KeyCode::Right => {
-                                if forms.len() > 1 {
-                                    form_idx = (form_idx + 1) % forms.len();
-                                    let target = forms[form_idx].clone();
-                                    show_loading_banner(&mut out, &target);
-                                    if let Some(next_form) = load_showcase_mon(&target, Some(&base_data), shiny, hd_mode) {
-                                        cur_query = target;
-                                        mon = next_form;
-                                        cache_key = (0, 0, String::new(), false, false);
-                                        frame_idx = 0;
-                                        next_frame_at = Instant::now();
-                                        clear_needed = true;
-                                        force_ui = true;
-                                        force_art = true;
-                                        if play_cry { let _ = spawn_play_cry(mon.id, mon.raw_slug.clone(), mon.cry_url.clone()); }
-                                    }
-                                }
-                            }
-                            KeyCode::Left => {
-                                if forms.len() > 1 {
-                                    form_idx = (form_idx + forms.len() - 1) % forms.len();
-                                    let target = forms[form_idx].clone();
-                                    show_loading_banner(&mut out, &target);
-                                    if let Some(prev_form) = load_showcase_mon(&target, Some(&base_data), shiny, hd_mode) {
-                                        cur_query = target;
-                                        mon = prev_form;
-                                        cache_key = (0, 0, String::new(), false, false);
-                                        frame_idx = 0;
-                                        next_frame_at = Instant::now();
-                                        clear_needed = true;
-                                        force_ui = true;
-                                        force_art = true;
-                                        if play_cry { let _ = spawn_play_cry(mon.id, mon.raw_slug.clone(), mon.cry_url.clone()); }
-                                    }
-                                }
-                            }
-                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('r') | KeyCode::Char('R') => {
-                                let next_id = ((rand_seed() % 1025) + 1).to_string();
-                                show_loading_banner(&mut out, &format!("Pokemon #{}", next_id));
-                                if let Some(next_mon) = load_showcase_mon(&next_id, None, shiny, hd_mode) {
-                                    cur_query = next_id;
-                                    base_data = next_mon.data.clone();
-                                    forms = next_mon.form_slugs.clone();
-                                    form_idx = forms.iter().position(|s| s.eq_ignore_ascii_case(&next_mon.raw_slug)).unwrap_or(0);
-                                    mon = next_mon;
-                                    lore_offset = 0;
-                                    cache_key = (0, 0, String::new(), false, false);
-                                    frame_idx = 0;
-                                    next_frame_at = Instant::now();
-                                    clear_needed = true;
-                                    force_ui = true;
-                                    force_art = true;
-                                    if bgm_override.is_none() {
-                                        let auto_t = auto_select_track(&mon.types, 0, false, false);
-                                        if auto_t != track {
-                                            let was_m = bgm.is_muted();
-                                            bgm.stop();
-                                            track = auto_t;
-                                            bgm = BgmPlayer::start(track, was_m);
-                                        }
-                                    }
-                                    if play_cry { let _ = spawn_play_cry(mon.id, mon.raw_slug.clone(), mon.cry_url.clone()); }
-                                }
-                            }
-                            _ => {}
                         }
                     }
                     Event::Resize(_, _) => {
@@ -570,6 +506,150 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
             }
         }
 
+        match act {
+            ScAction::None => {}
+            ScAction::Quit => break,
+            ScAction::ToggleLore => {
+                lore_paused = !lore_paused;
+                play_sfx(SfxKind::Cursor, bgm.is_muted());
+                force_ui = true;
+            }
+            ScAction::Cry => {
+                let _ = spawn_play_cry(mon.id, mon.raw_slug.clone(), mon.cry_url.clone());
+            }
+            ScAction::Mute => {
+                bgm.toggle_mute();
+                play_sfx(SfxKind::Cursor, bgm.is_muted());
+                force_ui = true;
+            }
+            ScAction::NextTrack => {
+                let was_m = bgm.is_muted();
+                bgm.stop();
+                track = track.next();
+                bgm = BgmPlayer::start(track, was_m);
+                play_sfx(SfxKind::Cursor, was_m);
+                force_ui = true;
+            }
+            ScAction::PlayPause => {
+                play_sfx(SfxKind::Cursor, bgm.is_muted());
+                if hd_mode {
+                    hd_mode = false;
+                    anim_paused = false;
+                    show_loading_banner(&mut out, &format!("{} animation", mon.name));
+                    mon.ensure_anim_frames(shiny);
+                    cache_key = (0, 0, String::new(), false, false);
+                    frame_idx = 0;
+                    next_frame_at = Instant::now();
+                    clear_needed = true;
+                    force_ui = true;
+                    force_art = true;
+                } else {
+                    anim_paused = !anim_paused;
+                    next_frame_at = Instant::now();
+                    force_ui = true;
+                }
+            }
+            ScAction::ToggleHd => {
+                play_sfx(SfxKind::Cursor, bgm.is_muted());
+                hd_mode = !hd_mode;
+                if hd_mode {
+                    show_loading_banner(&mut out, &format!("{} HD artwork", mon.name));
+                    mon.ensure_hd_img(shiny);
+                } else {
+                    anim_paused = false;
+                    show_loading_banner(&mut out, &format!("{} animation", mon.name));
+                    mon.ensure_anim_frames(shiny);
+                }
+                cache_key = (0, 0, String::new(), false, false);
+                frame_idx = 0;
+                next_frame_at = Instant::now();
+                clear_needed = true;
+                force_ui = true;
+                force_art = true;
+            }
+            ScAction::ToggleShiny => {
+                shiny = !shiny;
+                play_sfx(if shiny { SfxKind::Tera } else { SfxKind::Cursor }, bgm.is_muted());
+                show_loading_banner(&mut out, &format!("{} {}", mon.name, if shiny { "Shiny" } else { "Normal" }));
+                if let Some(reloaded) = load_showcase_mon(&cur_query, Some(&base_data), shiny, hd_mode) {
+                    mon = reloaded;
+                    cache_key = (0, 0, String::new(), false, false);
+                    frame_idx = 0;
+                    next_frame_at = Instant::now();
+                    clear_needed = true;
+                    force_ui = true;
+                    force_art = true;
+                }
+            }
+            ScAction::NextForm => {
+                if forms.len() > 1 {
+                    form_idx = (form_idx + 1) % forms.len();
+                    let target = forms[form_idx].clone();
+                    play_sfx(SfxKind::Confirm, bgm.is_muted());
+                    show_loading_banner(&mut out, &target);
+                    if let Some(next_form) = load_showcase_mon(&target, Some(&base_data), shiny, hd_mode) {
+                        cur_query = target;
+                        mon = next_form;
+                        cache_key = (0, 0, String::new(), false, false);
+                        frame_idx = 0;
+                        next_frame_at = Instant::now();
+                        clear_needed = true;
+                        force_ui = true;
+                        force_art = true;
+                        if play_cry { let _ = spawn_play_cry(mon.id, mon.raw_slug.clone(), mon.cry_url.clone()); }
+                    }
+                }
+            }
+            ScAction::PrevForm => {
+                if forms.len() > 1 {
+                    form_idx = (form_idx + forms.len() - 1) % forms.len();
+                    let target = forms[form_idx].clone();
+                    play_sfx(SfxKind::Confirm, bgm.is_muted());
+                    show_loading_banner(&mut out, &target);
+                    if let Some(prev_form) = load_showcase_mon(&target, Some(&base_data), shiny, hd_mode) {
+                        cur_query = target;
+                        mon = prev_form;
+                        cache_key = (0, 0, String::new(), false, false);
+                        frame_idx = 0;
+                        next_frame_at = Instant::now();
+                        clear_needed = true;
+                        force_ui = true;
+                        force_art = true;
+                        if play_cry { let _ = spawn_play_cry(mon.id, mon.raw_slug.clone(), mon.cry_url.clone()); }
+                    }
+                }
+            }
+            ScAction::RandomMon => {
+                let next_id = ((rand_seed() % 1025) + 1).to_string();
+                play_sfx(SfxKind::Confirm, bgm.is_muted());
+                show_loading_banner(&mut out, &format!("Pokemon #{}", next_id));
+                if let Some(next_mon) = load_showcase_mon(&next_id, None, shiny, hd_mode) {
+                    cur_query = next_id;
+                    base_data = next_mon.data.clone();
+                    forms = next_mon.form_slugs.clone();
+                    form_idx = forms.iter().position(|s| s.eq_ignore_ascii_case(&next_mon.raw_slug)).unwrap_or(0);
+                    mon = next_mon;
+                    lore_offset = 0;
+                    cache_key = (0, 0, String::new(), false, false);
+                    frame_idx = 0;
+                    next_frame_at = Instant::now();
+                    clear_needed = true;
+                    force_ui = true;
+                    force_art = true;
+                    if bgm_override.is_none() {
+                        let auto_t = auto_select_track(&mon.types, 0, false, false);
+                        if auto_t != track {
+                            let was_m = bgm.is_muted();
+                            bgm.stop();
+                            track = auto_t;
+                            bgm = BgmPlayer::start(track, was_m);
+                        }
+                    }
+                    if play_cry { let _ = spawn_play_cry(mon.id, mon.raw_slug.clone(), mon.cry_url.clone()); }
+                }
+            }
+        }
+
         let now = Instant::now();
         let (tw, th) = term_dims();
         let is_split = tw >= 84 && th >= 20;
@@ -577,18 +657,22 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
         let box_h = th.clamp(14, 70).min(th);
         let col0 = tw.saturating_sub(box_w) / 2 + 1;
         let row0 = th.saturating_sub(box_h) / 2 + 1;
+        hit_box_cols = (col0, col0 + box_w.saturating_sub(1));
 
         let (art_col, art_row, art_cols, art_rows, lore_w) = if is_split {
             let inner_h = box_h.saturating_sub(4).max(8);
             let left_in = ((box_w.saturating_sub(3)) * 52 / 100).clamp(24, (box_w.saturating_sub(3)).saturating_sub(26).max(24));
             let right_in = box_w.saturating_sub(left_in + 3).max(24);
+            hit_footer_row = row0 + 2 + inner_h;
             (col0 + 2, row0 + 1, left_in.saturating_sub(2), inner_h, right_in.saturating_sub(2))
         } else {
             let cw = box_w.saturating_sub(4).max(12);
-            let lore_rows: usize = if box_h >= 20 { 3 } else { 2 };
+            let lore_rows: usize = if box_h >= 22 { 3 } else { 2 };
             let art_h = box_h.saturating_sub(lore_rows + 7).max(4);
+            hit_footer_row = row0 + 5 + art_h + lore_rows;
             (col0 + 2, row0 + 3, cw, art_h, cw)
         };
+        hit_art_rect = (art_col, art_row, art_cols, art_rows);
 
         let can_use_gfx = gfx_proto.is_some() && art_rows >= 6 && art_cols >= 16;
         let key = (tw, th, mon.raw_slug.clone(), shiny, hd_mode);
@@ -596,12 +680,13 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
             cache_key = key;
             cached_lore = build_lore_feed(&mon.lore, lore_w);
             gfx_frames.clear();
-            hb_frames.clear();
+            quad_frames.clear();
+            let h_m = mon.height as f32;
             if hd_mode {
                 mon.ensure_hd_img(shiny);
                 if !can_use_gfx {
                     if let Some(img) = mon.hd_or_fallback() {
-                        hb_frames = bake_halfblock_frames(&[(img.clone(), 200)], art_cols.max(8) as u32, (art_rows.saturating_sub(1).max(4) * 2) as u32);
+                        quad_frames = bake_quadrant_frames(&[(img.clone(), 200)], h_m, art_cols.max(8), art_rows.saturating_sub(1).max(4));
                     }
                 }
             } else {
@@ -613,7 +698,7 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
                     gfx_ur = ur;
                     gfx_frames = baked;
                 } else {
-                    hb_frames = bake_halfblock_frames(&mon.raw_frames, art_cols.max(8) as u32, (art_rows.saturating_sub(1).max(4) * 2) as u32);
+                    quad_frames = bake_quadrant_frames(&mon.raw_frames, h_m, art_cols.max(8), art_rows.saturating_sub(1).max(4));
                 }
             }
             frame_idx = 0;
@@ -624,11 +709,11 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
         }
 
         let anim_step_due = !hd_mode && !anim_paused && now >= next_frame_at
-            && ((can_use_gfx && gfx_frames.len() > 1) || (!can_use_gfx && hb_frames.len() > 1));
+            && ((can_use_gfx && gfx_frames.len() > 1) || (!can_use_gfx && quad_frames.len() > 1));
         if anim_step_due {
-            let len = if can_use_gfx { gfx_frames.len() } else { hb_frames.len() };
+            let len = if can_use_gfx { gfx_frames.len() } else { quad_frames.len() };
             frame_idx = (frame_idx + 1) % len.max(1);
-            let delay = if can_use_gfx { gfx_frames[frame_idx].1 } else { hb_frames[frame_idx].2 };
+            let delay = if can_use_gfx { gfx_frames[frame_idx].1 } else { quad_frames[frame_idx].2 };
             next_frame_at = now + Duration::from_millis(delay.clamp(40, 260));
             force_art = true;
             if !can_use_gfx { force_ui = true; }
@@ -656,10 +741,10 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
         let play_hint = if hd_mode { "[P] Anim  " } else if anim_paused { "[P] Play  " } else { "[P] Pause  " };
         let footer_txt = if box_w >= 100 {
             format!("{}[S] Shiny  {}[H] HD/Anim  [N] Random  [C] Cry  [SPC] Lore  [M] {}  [B] Track  [Q] Quit", form_hint, play_hint, bgm_tag)
-        } else if box_w >= 64 {
-            format!("{}[S]Shiny [P]Play [H]HD [N]Next [C]Cry [M]BGM [Q]Quit", if forms.len() > 1 { "[F]Form " } else { "" })
+        } else if box_w >= 62 {
+            format!("{}[S]Shiny [H]HD [N]Next [C]Cry [M]BGM [Q]Quit", if forms.len() > 1 { "[F]Form " } else { "" })
         } else {
-            "[F]Frm [S]Shn [P]Ply [H]HD [N]Nxt [Q]Quit".into()
+            "[F]Frm [S]Shn [H]HD [N]Nxt [M]BGM [Q]Quit".into()
         };
 
         if ui_due || force_ui {
@@ -679,7 +764,7 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
                 let mid_col = col0 + 1 + left_in;
                 let sep_row = row0 + 1 + inner_h;
 
-                let mut buf = String::with_capacity(if can_use_gfx { 8192 } else { 20480 });
+                let mut buf = String::with_capacity(if can_use_gfx { 8192 } else { 24576 });
                 buf.push_str("\x1b[?2026h");
                 buf.push_str(&format!("\x1b[{};{}H{}", row0, col0, top));
                 if can_use_gfx {
@@ -689,7 +774,7 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
                         buf.push_str(&format!("\x1b[{};{}H{} {} {}", r1, mid_col, bv, rline, bv));
                     }
                 } else {
-                    let (sw, slines, _) = &hb_frames[frame_idx % hb_frames.len().max(1)];
+                    let (sw, slines, _) = &quad_frames[frame_idx % quad_frames.len().max(1)];
                     let top_sp = inner_h.saturating_sub(slines.len()) / 2;
                     let lp = left_cw.saturating_sub(*sw) / 2;
                     let rp = left_cw.saturating_sub(*sw + lp);
@@ -710,7 +795,7 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
             } else {
                 let inner = box_w.saturating_sub(2);
                 let cw = box_w.saturating_sub(4).max(12);
-                let lore_rows: usize = if box_h >= 20 { 3 } else { 2 };
+                let lore_rows: usize = if box_h >= 22 { 3 } else { 2 };
                 let art_h = box_h.saturating_sub(lore_rows + 7).max(4);
                 let form_s = if forms.len() > 1 { format!(" ({}/{})", form_idx + 1, forms.len()) } else { String::new() };
                 let hdr = format!("#{:04} {}{} [{}]{} [{}]", mon.id, mon.name, form_s, mon.types.join("/"), if shiny { " ★" } else { "" }, mode_tag);
@@ -721,7 +806,7 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
                 let lore_start_r = row0 + 4 + art_h;
                 let foot_sep_r = lore_start_r + lore_rows;
 
-                let mut buf = String::with_capacity(14336);
+                let mut buf = String::with_capacity(18432);
                 buf.push_str("\x1b[?2026h");
                 buf.push_str(&format!("\x1b[{};{}H{}", row0, col0, top));
                 buf.push_str(&format!("\x1b[{};{}H{} {} {}", row0 + 1, col0, bv, center_str(&hdr, cw).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold(), bv));
@@ -733,7 +818,7 @@ pub fn run_showcase_mode(query: Option<&str>, mut shiny: bool, mut hd_mode: bool
                         buf.push_str(&format!("\x1b[{};{}H{}", r1, col0 + box_w - 1, bv));
                     }
                 } else {
-                    let (sw, slines, _) = &hb_frames[frame_idx % hb_frames.len().max(1)];
+                    let (sw, slines, _) = &quad_frames[frame_idx % quad_frames.len().max(1)];
                     let top_sp = art_h.saturating_sub(slines.len()) / 2;
                     let lp = cw.saturating_sub(*sw) / 2;
                     let rp = cw.saturating_sub(*sw + lp);
