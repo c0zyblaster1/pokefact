@@ -10,6 +10,8 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 #[cfg(not(target_os = "android"))]
 use rodio::{buffer::SamplesBuffer, OutputStream, Sink, Source};
+#[cfg(not(target_os = "android"))]
+use std::sync::{mpsc, OnceLock};
 
 use crate::{center_str, pad_right, term_dims, Rgb};
 
@@ -129,6 +131,95 @@ impl BgmTrack {
     #[allow(dead_code)]
     pub fn prev(self) -> Self {
         Self::from_index(self.index() + ALL_TRACKS.len() - 1)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SfxKind {
+    Cursor,
+    Confirm,
+    Back,
+    HitNormal,
+    HitSuper,
+    HitResist,
+    Crit,
+    Status,
+    StatUp,
+    StatDown,
+    Heal,
+    Tera,
+    BallThrow,
+    BallWobble,
+    BallCatch,
+    Faint,
+    LowHp,
+}
+
+const ALL_SFX: [SfxKind; 17] = [
+    SfxKind::Cursor,
+    SfxKind::Confirm,
+    SfxKind::Back,
+    SfxKind::HitNormal,
+    SfxKind::HitSuper,
+    SfxKind::HitResist,
+    SfxKind::Crit,
+    SfxKind::Status,
+    SfxKind::StatUp,
+    SfxKind::StatDown,
+    SfxKind::Heal,
+    SfxKind::Tera,
+    SfxKind::BallThrow,
+    SfxKind::BallWobble,
+    SfxKind::BallCatch,
+    SfxKind::Faint,
+    SfxKind::LowHp,
+];
+
+impl SfxKind {
+    #[allow(dead_code)]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Cursor => "cursor",
+            Self::Confirm => "confirm",
+            Self::Back => "back",
+            Self::HitNormal => "hit_norm",
+            Self::HitSuper => "hit_super",
+            Self::HitResist => "hit_res",
+            Self::Crit => "crit",
+            Self::Status => "status",
+            Self::StatUp => "stat_up",
+            Self::StatDown => "stat_down",
+            Self::Heal => "heal",
+            Self::Tera => "tera",
+            Self::BallThrow => "ball_throw",
+            Self::BallWobble => "ball_wobble",
+            Self::BallCatch => "ball_catch",
+            Self::Faint => "faint",
+            Self::LowHp => "low_hp",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cursor => "Menu Cursor",
+            Self::Confirm => "Menu Confirm",
+            Self::Back => "Menu Cancel",
+            Self::HitNormal => "Attack Hit",
+            Self::HitSuper => "Super Effective!",
+            Self::HitResist => "Resisted Hit",
+            Self::Crit => "Critical Hit!",
+            Self::Status => "Status Inflict",
+            Self::StatUp => "Stat Boost",
+            Self::StatDown => "Stat Drop",
+            Self::Heal => "Heal Chime",
+            Self::Tera => "Terastallize",
+            Self::BallThrow => "Ball Throw",
+            Self::BallWobble => "Ball Wobble",
+            Self::BallCatch => "GOTCHA! Lock",
+            Self::Faint => "KO Faint",
+            Self::LowHp => "Low HP Alarm",
+        }
     }
 }
 
@@ -369,6 +460,115 @@ fn synth_jingle_samples(notes: &[(i32, f32)], duty: f32) -> Vec<f32> {
     out
 }
 
+fn synth_sweep(start_hz: f32, end_hz: f32, dur_sec: f32, duty: f32, noise_mix: f32, gain: f32) -> Vec<f32> {
+    let n = (SAMPLE_RATE as f32 * dur_sec).max(1.0) as usize;
+    let mut out = Vec::with_capacity(n);
+    let mut phase = 0.0f32;
+    let mut rng: u32 = 0xCAFE_BABE;
+    for i in 0..n {
+        let frac = i as f32 / n as f32;
+        let hz = start_hz + (end_hz - start_hz) * frac;
+        phase += hz / SAMPLE_RATE as f32;
+        let env = if frac < 0.04 { frac / 0.04 } else { (1.0 - frac).powf(0.85) };
+        let tone = pulse_wave(phase, duty);
+        let nz = if noise_mix > 0.0 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((rng >> 16) as f32 / 32768.0) - 1.0) * noise_mix
+        } else { 0.0 };
+        out.push(((tone * (1.0 - noise_mix) + nz) * env * gain).clamp(-0.95, 0.95));
+    }
+    out
+}
+
+fn synth_sfx_samples(kind: SfxKind) -> Vec<f32> {
+    match kind {
+        SfxKind::Cursor => synth_jingle_samples(&[(81, 0.022), (88, 0.026)], 0.25),
+        SfxKind::Confirm => synth_jingle_samples(&[(76, 0.024), (83, 0.024), (88, 0.045)], 0.25),
+        SfxKind::Back => synth_jingle_samples(&[(78, 0.028), (69, 0.045)], 0.5),
+        SfxKind::HitNormal => synth_sweep(210.0, 55.0, 0.14, 0.5, 0.48, 0.80),
+        SfxKind::HitResist => synth_sweep(145.0, 75.0, 0.10, 0.5, 0.20, 0.55),
+        SfxKind::HitSuper => {
+            let mut out = synth_sweep(340.0, 120.0, 0.09, 0.25, 0.55, 0.88);
+            out.extend(synth_sweep(240.0, 48.0, 0.18, 0.5, 0.42, 0.92));
+            out
+        }
+        SfxKind::Crit => {
+            let n = (SAMPLE_RATE as f32 * 0.26) as usize;
+            let mut out = Vec::with_capacity(n);
+            let mut p_hi = 0.0f32;
+            let mut p_lo = 0.0f32;
+            let mut rng: u32 = 0x55AA_1234;
+            for i in 0..n {
+                let frac = i as f32 / n as f32;
+                let hi_hz = if frac < 0.35 { 1760.0 } else { 2349.3 };
+                let lo_hz = 280.0 - 220.0 * frac;
+                p_hi += hi_hz / SAMPLE_RATE as f32;
+                p_lo += lo_hz / SAMPLE_RATE as f32;
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let nz = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                let env = (1.0 - frac).powf(0.75);
+                let v = (pulse_wave(p_hi, 0.125) * 0.38 + pulse_wave(p_lo, 0.5) * 0.32 + nz * 0.32) * env;
+                out.push(v.clamp(-0.95, 0.95));
+            }
+            out
+        }
+        SfxKind::Status => {
+            let n = (SAMPLE_RATE as f32 * 0.24) as usize;
+            let mut out = Vec::with_capacity(n);
+            let mut phase = 0.0f32;
+            for i in 0..n {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let frac = i as f32 / n as f32;
+                let hz = 480.0 + (2.0 * PI * 18.0 * t).sin() * 110.0;
+                phase += hz / SAMPLE_RATE as f32;
+                let env = (1.0 - frac * 0.8).max(0.0);
+                out.push((pulse_wave(phase, 0.25) * 0.45 * env).clamp(-0.95, 0.95));
+            }
+            out
+        }
+        SfxKind::StatUp => synth_jingle_samples(&[(72, 0.05), (76, 0.05), (79, 0.05), (84, 0.09)], 0.25),
+        SfxKind::StatDown => synth_jingle_samples(&[(67, 0.055), (65, 0.055), (62, 0.055), (59, 0.10)], 0.5),
+        SfxKind::Heal => synth_jingle_samples(&[(79, 0.07), (83, 0.07), (86, 0.07), (91, 0.15)], 0.25),
+        SfxKind::Tera => {
+            let n = (SAMPLE_RATE as f32 * 0.42) as usize;
+            let mut out = Vec::with_capacity(n);
+            let mut p1 = 0.0f32;
+            let mut p2 = 0.0f32;
+            let mut p3 = 0.0f32;
+            for i in 0..n {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let frac = i as f32 / n as f32;
+                let base = 523.25 * 2.0f32.powf(frac * 1.25);
+                let shimmer = 1.0 + 0.015 * (2.0 * PI * 24.0 * t).sin();
+                p1 += (base * shimmer) / SAMPLE_RATE as f32;
+                p2 += (base * 1.25) / SAMPLE_RATE as f32;
+                p3 += (base * 1.5) / SAMPLE_RATE as f32;
+                let env = if frac < 0.08 { frac / 0.08 } else { (1.0 - frac * 0.85).max(0.0) };
+                let v = (pulse_wave(p1, 0.125) * 0.28 + tri_wave(p2) * 0.26 + pulse_wave(p3, 0.25) * 0.22) * env;
+                out.push(v.clamp(-0.95, 0.95));
+            }
+            out
+        }
+        SfxKind::BallThrow => synth_sweep(230.0, 940.0, 0.18, 0.25, 0.22, 0.65),
+        SfxKind::BallWobble => {
+            let mut out = synth_sweep(310.0, 450.0, 0.055, 0.5, 0.15, 0.60);
+            out.extend(synth_sweep(450.0, 280.0, 0.065, 0.5, 0.15, 0.55));
+            out
+        }
+        SfxKind::BallCatch => {
+            let mut out = synth_sweep(980.0, 620.0, 0.04, 0.25, 0.35, 0.70);
+            out.extend(synth_jingle_samples(&[(84, 0.06), (88, 0.06), (91, 0.06), (96, 0.18)], 0.25));
+            out
+        }
+        SfxKind::Faint => {
+            let mut out = synth_sweep(620.0, 68.0, 0.36, 0.5, 0.12, 0.75);
+            out.extend(synth_sweep(110.0, 45.0, 0.09, 0.5, 0.45, 0.70));
+            out
+        }
+        SfxKind::LowHp => synth_jingle_samples(&[(81, 0.10), (76, 0.10)], 0.25),
+    }
+}
+
 #[cfg(target_os = "android")]
 fn write_wav_file(path: &std::path::Path, samples: &[f32]) -> io::Result<()> {
     let data_bytes = (samples.len() * 2) as u32;
@@ -392,22 +592,44 @@ fn write_wav_file(path: &std::path::Path, samples: &[f32]) -> io::Result<()> {
     std::fs::write(path, buf)
 }
 
-fn play_oneshot_samples(samples: Vec<f32>, muted: bool) {
-    if muted || samples.is_empty() { return; }
-    thread::spawn(move || {
-        #[cfg(not(target_os = "android"))]
-        {
+#[cfg(not(target_os = "android"))]
+fn sfx_sender() -> &'static mpsc::Sender<(Vec<f32>, f32)> {
+    static TX: OnceLock<mpsc::Sender<(Vec<f32>, f32)>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(Vec<f32>, f32)>();
+        thread::spawn(move || {
             let Ok((_stream, handle)) = OutputStream::try_default() else { return; };
-            let Ok(sink) = Sink::try_new(&handle) else { return; };
-            sink.set_volume(0.45);
-            sink.append(SamplesBuffer::new(1, SAMPLE_RATE, samples));
-            sink.sleep_until_end();
-        }
-        #[cfg(target_os = "android")]
-        {
+            while let Ok((samples, vol)) = rx.recv() {
+                if let Ok(sink) = Sink::try_new(&handle) {
+                    sink.set_volume(vol);
+                    sink.append(SamplesBuffer::new(1, SAMPLE_RATE, samples));
+                    sink.detach();
+                }
+            }
+        });
+        tx
+    })
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_SFX_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn play_oneshot_samples(samples: Vec<f32>, vol: f32, tag: &'static str, muted: bool) {
+    if muted || samples.is_empty() { return; }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = tag;
+        let _ = sfx_sender().send((samples, vol));
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = vol;
+        if ANDROID_SFX_BUSY.swap(true, Ordering::AcqRel) { return; }
+        thread::spawn(move || {
             use std::process::{Command, Stdio};
-            let path = std::env::temp_dir().join("pokefact_jingle.wav");
-            if write_wav_file(&path, &samples).is_ok() {
+            let path = std::env::temp_dir().join(format!("pokefact_sfx_{}.wav", tag));
+            let ok = path.exists() || write_wav_file(&path, &samples).is_ok();
+            if ok {
                 let p = path.to_string_lossy().to_string();
                 let players: &[(&str, &[&str])] = &[
                     ("play-audio", &[&p]),
@@ -416,12 +638,25 @@ fn play_oneshot_samples(samples: Vec<f32>, muted: bool) {
                 ];
                 for (bin, args) in players {
                     if let Ok(st) = Command::new(bin).args(*args).stdout(Stdio::null()).stderr(Stdio::null()).status() {
-                        if st.success() { return; }
+                        if st.success() { break; }
                     }
                 }
             }
-        }
-    });
+            ANDROID_SFX_BUSY.store(false, Ordering::Release);
+        });
+    }
+}
+
+#[allow(dead_code)]
+pub fn play_sfx(kind: SfxKind, muted: bool) {
+    if muted { return; }
+    let vol = match kind {
+        SfxKind::Cursor | SfxKind::Back => 0.30,
+        SfxKind::Confirm | SfxKind::BallWobble => 0.36,
+        SfxKind::Crit | SfxKind::HitSuper | SfxKind::Tera | SfxKind::BallCatch => 0.50,
+        _ => 0.42,
+    };
+    play_oneshot_samples(synth_sfx_samples(kind), vol, kind.id(), muted);
 }
 
 pub fn play_victory_fanfare(muted: bool) {
@@ -429,7 +664,7 @@ pub fn play_victory_fanfare(muted: bool) {
         (72, 0.11), (76, 0.11), (79, 0.11), (84, 0.24),
         (79, 0.12), (84, 0.42),
     ];
-    play_oneshot_samples(synth_jingle_samples(notes, 0.25), muted);
+    play_oneshot_samples(synth_jingle_samples(notes, 0.25), 0.46, "victory", muted);
 }
 
 #[allow(dead_code)]
@@ -437,7 +672,7 @@ pub fn play_defeat_dirge(muted: bool) {
     let notes: &[(i32, f32)] = &[
         (72, 0.18), (71, 0.18), (70, 0.18), (69, 0.22), (65, 0.45),
     ];
-    play_oneshot_samples(synth_jingle_samples(notes, 0.5), muted);
+    play_oneshot_samples(synth_jingle_samples(notes, 0.5), 0.46, "defeat", muted);
 }
 
 pub struct BgmPlayer {
@@ -460,10 +695,10 @@ impl BgmPlayer {
             {
                 let Ok((_stream, handle)) = OutputStream::try_default() else { return; };
                 let Ok(sink) = Sink::try_new(&handle) else { return; };
-                sink.set_volume(if mf.load(Ordering::Relaxed) { 0.0 } else { 0.36 });
+                sink.set_volume(if mf.load(Ordering::Relaxed) { 0.0 } else { 0.34 });
                 sink.append(SamplesBuffer::new(1, SAMPLE_RATE, samples).repeat_infinite());
                 while !sf.load(Ordering::Relaxed) {
-                    let target = if mf.load(Ordering::Relaxed) { 0.0 } else { 0.36 };
+                    let target = if mf.load(Ordering::Relaxed) { 0.0 } else { 0.34 };
                     if (sink.volume() - target).abs() > 0.01 {
                         sink.set_volume(target);
                     }
@@ -577,6 +812,8 @@ impl Drop for RadioGuard {
 pub fn run_jukebox_mode(initial: Option<&str>) {
     let mut track = initial.map(BgmTrack::parse).unwrap_or(BgmTrack::Champion);
     let mut player = BgmPlayer::start(track, false);
+    let mut sfx_idx: usize = 0;
+    let mut last_sfx: Option<SfxKind> = None;
     let _guard = RadioGuard::enter();
     let mut out = io::stdout();
     let start = Instant::now();
@@ -586,7 +823,7 @@ pub fn run_jukebox_mode(initial: Option<&str>) {
         let w = tw.saturating_sub(4).clamp(44, 88).min(tw);
         let cw = w.saturating_sub(4);
         let col0 = tw.saturating_sub(w) / 2 + 1;
-        let row0 = th.saturating_sub(18) / 2 + 1;
+        let row0 = th.saturating_sub(19) / 2 + 1;
         let col = track.color();
         let bv = "│".truecolor(col.0, col.1, col.2).to_string();
         let top = format!("╭{}╮", "─".repeat(w - 2)).truecolor(col.0, col.1, col.2);
@@ -618,11 +855,16 @@ pub fn run_jukebox_mode(initial: Option<&str>) {
         }
 
         let state = if player.is_muted() { "MUTED" } else { "PLAYING" };
+        let sfx_banner = match last_sfx {
+            Some(k) => format!("SFX PREVIEW: {} ({}/{})", k.name(), sfx_idx, ALL_SFX.len()),
+            None => "SFX BOARD: Press [S] to audition 17 Retro Combat SFX!".into(),
+        };
+
         let mut buf = String::with_capacity(8192);
         buf.push_str("\x1b[?2026h\x1b[2J");
         let mut r = row0;
         buf.push_str(&format!("\x1b[{};{}H{}", r, col0, top)); r += 1;
-        buf.push_str(&format!("\x1b[{};{}H{} {} {}", r, col0, bv, center_str("POKEFACT POKE-RADIO — 8-BIT SYNTH JUKEBOX", cw).truecolor(255, 215, 70).bold(), bv)); r += 1;
+        buf.push_str(&format!("\x1b[{};{}H{} {} {}", r, col0, bv, center_str("POKEFACT POKE-RADIO — 8-BIT SYNTH & SFX DECK", cw).truecolor(255, 215, 70).bold(), bv)); r += 1;
         buf.push_str(&format!("\x1b[{};{}H{} {} {}", r, col0, bv, center_str(&format!("♪ {} [{}] — {}", track.name(), state, track.subtitle()), cw).truecolor(col.0, col.1, col.2).bold(), bv)); r += 1;
         buf.push_str(&format!("\x1b[{};{}H{}", r, col0, sep)); r += 1;
         for er in &eq_rows {
@@ -647,7 +889,8 @@ pub fn run_jukebox_mode(initial: Option<&str>) {
         }
 
         buf.push_str(&format!("\x1b[{};{}H{}", r, col0, sep)); r += 1;
-        buf.push_str(&format!("\x1b[{};{}H{} {} {}", r, col0, bv, center_str("[1-8] Select Track  [←/→] Prev/Next  [SPACE/M] Mute  [F] Fanfare  [Q] Quit", cw).truecolor(175, 205, 235), bv)); r += 1;
+        buf.push_str(&format!("\x1b[{};{}H{} {} {}", r, col0, bv, center_str(&sfx_banner, cw).truecolor(120, 240, 255), bv)); r += 1;
+        buf.push_str(&format!("\x1b[{};{}H{} {} {}", r, col0, bv, center_str("[1-8] Track  [←/→] Switch  [S] Test SFX  [F] Fanfare  [M] Mute  [Q] Quit", cw).truecolor(175, 205, 235), bv)); r += 1;
         buf.push_str(&format!("\x1b[{};{}H{}\x1b[?2026l", r, col0, bot));
         let _ = out.write_all(buf.as_bytes());
         let _ = out.flush();
@@ -661,6 +904,12 @@ pub fn run_jukebox_mode(initial: Option<&str>) {
                     match k.code {
                         KeyCode::Char(' ') | KeyCode::Char('m') | KeyCode::Char('M') => player.toggle_mute(),
                         KeyCode::Char('f') | KeyCode::Char('F') => play_victory_fanfare(player.is_muted()),
+                        KeyCode::Char('s') | KeyCode::Char('S') => {
+                            let kind = ALL_SFX[sfx_idx % ALL_SFX.len()];
+                            sfx_idx = (sfx_idx + 1) % ALL_SFX.len();
+                            last_sfx = Some(kind);
+                            play_sfx(kind, player.is_muted());
+                        }
                         KeyCode::Right | KeyCode::Char('n') | KeyCode::Char('N') => {
                             let muted = player.is_muted();
                             player.stop();
