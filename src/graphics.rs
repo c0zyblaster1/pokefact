@@ -37,7 +37,9 @@ fn current_term_dims() -> (usize, usize) {
         .map(|(w, h)| ((w as usize).max(20), (h as usize).max(12)))
         .or_else(|_| {
             terminal_size::terminal_size()
-                .map(|(terminal_size::Width(w), terminal_size::Height(h))| ((w as usize).max(20), (h as usize).max(12)))
+                .map(|(terminal_size::Width(w), terminal_size::Height(h))| {
+                    ((w as usize).max(20), (h as usize).max(12))
+                })
                 .ok_or(())
         })
         .unwrap_or((80, 24))
@@ -60,11 +62,15 @@ fn fnv1a_64(s: &str) -> u64 {
 }
 
 pub fn fetch_cached_bytes(url: &str) -> Option<Vec<u8>> {
-    if url.is_empty() { return None; }
+    if url.is_empty() {
+        return None;
+    }
     let ext = if url.to_lowercase().contains(".gif") { "gif" } else { "png" };
     let path = sprites_cache_dir().join(format!("{:016x}.{}", fnv1a_64(url), ext));
     if let Ok(bytes) = fs::read(&path) {
-        if !bytes.is_empty() { return Some(bytes); }
+        if !bytes.is_empty() {
+            return Some(bytes);
+        }
     }
     let bytes = fetch_bytes(url)?;
     let _ = fs::write(&path, &bytes);
@@ -83,20 +89,37 @@ pub fn detect_terminal_gfx() -> Option<(bool, bool)> {
     }
     let term = env::var("TERM").unwrap_or_default().to_lowercase();
     let term_prog = env::var("TERM_PROGRAM").unwrap_or_default().to_lowercase();
-    let is_kitty = env::var("KITTY_WINDOW_ID").is_ok() || env::var("WEZTERM_EXECUTABLE").is_ok()
-        || term.contains("kitty") || term_prog.contains("wezterm") || term_prog.contains("ghostty");
-    let is_sixel = env::var("WT_SESSION").is_ok() || term.contains("sixel") || term.contains("foot")
-        || term_prog.contains("iterm") || term_prog.contains("mintty")
-        || env::var("TERMUX_SIXEL").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
-    if is_kitty || is_sixel { Some((is_kitty, is_sixel)) } else { None }
+    let is_kitty = env::var("KITTY_WINDOW_ID").is_ok()
+        || env::var("WEZTERM_EXECUTABLE").is_ok()
+        || term.contains("kitty")
+        || term_prog.contains("wezterm")
+        || term_prog.contains("ghostty");
+    let is_sixel = env::var("WT_SESSION").is_ok()
+        || term.contains("sixel")
+        || term.contains("foot")
+        || term_prog.contains("iterm")
+        || term_prog.contains("mintty")
+        || env::var("TERMUX_SIXEL")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    if is_kitty || is_sixel {
+        Some((is_kitty, is_sixel))
+    } else {
+        None
+    }
 }
 
 #[allow(dead_code)]
 pub fn standardized_size_factor(height_m: f32) -> f32 {
-    if height_m < 0.70 { 0.82 }
-    else if height_m < 1.75 { 0.92 }
-    else if height_m < 3.60 { 1.00 }
-    else { 1.08 }
+    if height_m < 0.70 {
+        0.82
+    } else if height_m < 1.75 {
+        0.92
+    } else if height_m < 3.60 {
+        1.00
+    } else {
+        1.08
+    }
 }
 
 #[allow(dead_code)]
@@ -112,15 +135,36 @@ pub fn fit_visual_box(src_w: u32, src_h: u32, max_w: u32, max_h: u32, height_m: 
     let area_w = area_h * aspect;
     let fit_sc = (mw / sw).min(mh / sh);
     let area_sc = (area_w / sw).min(area_h / sh);
-    let sc = fit_sc.min(area_sc).max((fit_sc * 0.62).min(fit_sc));
+    let sc = fit_sc.min(area_sc).max((fit_sc * 0.64).min(fit_sc));
     let fw = (sw * sc).round().clamp(4.0, mw) as u32;
     let fh = (sh * sc).round().clamp(4.0, mh) as u32;
     (fw, fh)
 }
 
+/// Computes exact aspect-ratio-locked `(px_w, px_h)` subpixel dimensions for 2x2 Quadrant rendering.
+/// Because monospace cells are ~1 wide by 2 tall, `out_cols` wide x `out_rows` tall has physical
+/// proportions `out_cols : (out_rows * 2)`, so `px_w = out_cols * 2` and `px_h = out_rows * 2`.
+#[allow(dead_code)]
+pub fn fit_quadrant_box(
+    src_w: u32,
+    src_h: u32,
+    max_cols: usize,
+    max_rows: usize,
+    height_m: f32,
+) -> (u32, u32) {
+    let mc = max_cols.max(4) as u32;
+    let mr = max_rows.max(3) as u32;
+    let (sq_w, sq_h) = fit_visual_box(src_w, src_h, mc, mr * 2, height_m);
+    let out_cols = sq_w.clamp(2, mc);
+    let out_rows = ((sq_h + 1) / 2).clamp(2, mr);
+    (out_cols * 2, out_rows * 2)
+}
+
 #[allow(dead_code)]
 pub fn tint_image(img: &DynamicImage, tint: SpriteTint, phase: u8) -> DynamicImage {
-    if tint == SpriteTint::None { return img.clone(); }
+    if tint == SpriteTint::None {
+        return img.clone();
+    }
     let mut rgba = img.to_rgba8();
     let pulse = if phase % 2 == 0 { 0.34f32 } else { 0.18f32 };
     let (tr, tg, tb, strength): (f32, f32, f32, f32) = match tint {
@@ -139,7 +183,9 @@ pub fn tint_image(img: &DynamicImage, tint: SpriteTint, phase: u8) -> DynamicIma
     };
     let inv = 1.0 - strength;
     for p in rgba.pixels_mut() {
-        if p[3] < 40 { continue; }
+        if p[3] < 40 {
+            continue;
+        }
         p[0] = (p[0] as f32 * inv + tr * strength).round().clamp(0.0, 255.0) as u8;
         p[1] = (p[1] as f32 * inv + tg * strength).round().clamp(0.0, 255.0) as u8;
         p[2] = (p[2] as f32 * inv + tb * strength).round().clamp(0.0, 255.0) as u8;
@@ -170,12 +216,16 @@ fn premul_resize(src: &RgbaImage, tw: u32, th: u32, filter: FilterType, alpha_cu
     let mut pm = RgbaImage::new(cw, ch);
     for (x, y, p) in src.enumerate_pixels() {
         let a = p[3] as u32;
-        pm.put_pixel(x, y, Rgba([
-            ((p[0] as u32 * a + 127) / 255) as u8,
-            ((p[1] as u32 * a + 127) / 255) as u8,
-            ((p[2] as u32 * a + 127) / 255) as u8,
-            p[3],
-        ]));
+        pm.put_pixel(
+            x,
+            y,
+            Rgba([
+                ((p[0] as u32 * a + 127) / 255) as u8,
+                ((p[1] as u32 * a + 127) / 255) as u8,
+                ((p[2] as u32 * a + 127) / 255) as u8,
+                p[3],
+            ]),
+        );
     }
     let resized = DynamicImage::ImageRgba8(pm).resize_exact(tw, th, filter).to_rgba8();
     let mut out = RgbaImage::new(tw, th);
@@ -195,7 +245,9 @@ fn premul_resize(src: &RgbaImage, tw: u32, th: u32, filter: FilterType, alpha_cu
 
 fn integer_scale_nearest(src: &RgbaImage, k: u32) -> RgbaImage {
     let (w, h) = src.dimensions();
-    if k <= 1 { return src.clone(); }
+    if k <= 1 {
+        return src.clone();
+    }
     let mut dst = RgbaImage::new(w * k, h * k);
     for y in 0..h {
         for x in 0..w {
@@ -210,17 +262,20 @@ fn integer_scale_nearest(src: &RgbaImage, k: u32) -> RgbaImage {
     dst
 }
 
-fn palette_snapped_downscale(src: &RgbaImage, tw: u32, th: u32) -> RgbaImage {
+fn palette_snapped_resample(src: &RgbaImage, tw: u32, th: u32) -> RgbaImage {
     let (cw, ch) = src.dimensions();
     let mut out = RgbaImage::new(tw, th);
+    if cw == 0 || ch == 0 {
+        return out;
+    }
     let sx = cw as f32 / tw.max(1) as f32;
     let sy = ch as f32 / th.max(1) as f32;
 
     for dy in 0..th {
-        let y0 = (dy as f32 * sy).floor() as u32;
+        let y0 = ((dy as f32 * sy).floor() as u32).min(ch - 1);
         let y1 = (((dy + 1) as f32 * sy).ceil() as u32).clamp(y0 + 1, ch);
         for dx in 0..tw {
-            let x0 = (dx as f32 * sx).floor() as u32;
+            let x0 = ((dx as f32 * sx).floor() as u32).min(cw - 1);
             let x1 = (((dx + 1) as f32 * sx).ceil() as u32).clamp(x0 + 1, cw);
             let total = ((x1 - x0) * (y1 - y0)).max(1);
 
@@ -238,8 +293,12 @@ fn palette_snapped_downscale(src: &RgbaImage, tw: u32, th: u32) -> RgbaImage {
                         gs += p[1] as u32;
                         bs += p[2] as u32;
                         let lum = (299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32) / 1000;
-                        if lum < 48 { dark_cnt += 1; }
-                        if lum < darkest.1 { darkest = (rgb, lum); }
+                        if lum < 48 {
+                            dark_cnt += 1;
+                        }
+                        if lum < darkest.1 {
+                            darkest = (rgb, lum);
+                        }
                     }
                 }
             }
@@ -248,7 +307,7 @@ fn palette_snapped_downscale(src: &RgbaImage, tw: u32, th: u32) -> RgbaImage {
                 out.put_pixel(dx, dy, Rgba([0, 0, 0, 0]));
                 continue;
             }
-            if dark_cnt * 100 >= opaque.len() as u32 * 40 {
+            if dark_cnt * 100 >= opaque.len() as u32 * 42 {
                 let d = darkest.0;
                 out.put_pixel(dx, dy, Rgba([d[0], d[1], d[2], 255]));
                 continue;
@@ -278,23 +337,17 @@ pub fn resize_pixel_crisp(img: &DynamicImage, target_w: u32, target_h: u32) -> D
     let rgba = img.to_rgba8();
 
     if cw <= 160 && ch <= 160 {
-        if tw == cw && th == ch { return DynamicImage::ImageRgba8(rgba); }
-        if tw >= cw && th >= ch {
-            let k = (tw / cw.max(1)).min(th / ch.max(1)).max(1);
-            let scaled = integer_scale_nearest(&rgba, k);
-            let (sw, sh) = scaled.dimensions();
-            if sw == tw && sh == th { return DynamicImage::ImageRgba8(scaled); }
-            let mut canvas = RgbaImage::from_pixel(tw, th, Rgba([0, 0, 0, 0]));
-            let ox = tw.saturating_sub(sw) / 2;
-            let oy = th.saturating_sub(sh);
-            for (x, y, p) in scaled.enumerate_pixels() {
-                if p[3] >= 45 && ox + x < tw && oy + y < th {
-                    canvas.put_pixel(ox + x, oy + y, *p);
-                }
-            }
-            return DynamicImage::ImageRgba8(canvas);
+        if tw == cw && th == ch {
+            return DynamicImage::ImageRgba8(rgba);
         }
-        return DynamicImage::ImageRgba8(palette_snapped_downscale(&rgba, tw, th));
+        if tw >= cw && th >= ch {
+            return DynamicImage::ImageRgba8(
+                DynamicImage::ImageRgba8(rgba)
+                    .resize_exact(tw, th, FilterType::Nearest)
+                    .to_rgba8(),
+            );
+        }
+        return DynamicImage::ImageRgba8(palette_snapped_resample(&rgba, tw, th));
     }
 
     DynamicImage::ImageRgba8(premul_resize(&rgba, tw, th, FilterType::Lanczos3, 115))
@@ -303,8 +356,12 @@ pub fn resize_pixel_crisp(img: &DynamicImage, target_w: u32, target_h: u32) -> D
 fn pixelize_artwork_to_sprite(img: &DynamicImage, base_max: u32) -> RgbaImage {
     let (cw, ch) = img.dimensions();
     let rgba = img.to_rgba8();
-    if cw <= 128 && ch <= 128 { return rgba; }
-    let sc = (base_max as f32 / cw.max(1) as f32).min(base_max as f32 / ch.max(1) as f32).min(1.0);
+    if cw <= 128 && ch <= 128 {
+        return rgba;
+    }
+    let sc = (base_max as f32 / cw.max(1) as f32)
+        .min(base_max as f32 / ch.max(1) as f32)
+        .min(1.0);
     let tw = ((cw as f32 * sc).round() as u32).clamp(16, base_max);
     let th = ((ch as f32 * sc).round() as u32).clamp(16, base_max);
     premul_resize(&rgba, tw, th, FilterType::Triangle, 145)
@@ -313,17 +370,31 @@ fn pixelize_artwork_to_sprite(img: &DynamicImage, base_max: u32) -> RgbaImage {
 pub fn scale_pixel_art_for_gfx(img: &DynamicImage, max_w: u32, max_h: u32) -> RgbaImage {
     let sprite = pixelize_artwork_to_sprite(img, 96);
     let (sw, sh) = sprite.dimensions();
+    if sw == 0 || sh == 0 {
+        return sprite;
+    }
     if sw <= max_w && sh <= max_h {
-        let k = (max_w / sw.max(1)).min(max_h / sh.max(1)).max(1);
-        integer_scale_nearest(&sprite, k)
+        let k = (max_w / sw).min(max_h / sh).max(1);
+        let fills_well = (sw * k) * 100 >= max_w * 74 || (sh * k) * 100 >= max_h * 74;
+        if fills_well {
+            integer_scale_nearest(&sprite, k)
+        } else {
+            let sc = (max_w as f32 / sw as f32).min(max_h as f32 / sh as f32);
+            let tw = ((sw as f32 * sc).round() as u32).clamp(8, max_w);
+            let th = ((sh as f32 * sc).round() as u32).clamp(8, max_h);
+            DynamicImage::ImageRgba8(sprite)
+                .resize_exact(tw, th, FilterType::Nearest)
+                .to_rgba8()
+        }
     } else {
-        let sc = (max_w as f32 / sw.max(1) as f32).min(max_h as f32 / sh.max(1) as f32);
+        let sc = (max_w as f32 / sw as f32).min(max_h as f32 / sh as f32);
         let tw = ((sw as f32 * sc).round() as u32).clamp(8, max_w);
         let th = ((sh as f32 * sc).round() as u32).clamp(8, max_h);
-        palette_snapped_downscale(&sprite, tw, th)
+        palette_snapped_resample(&sprite, tw, th)
     }
 }
 
+#[allow(dead_code)]
 pub fn resize_hq(img: &DynamicImage, target_w: u32, target_h: u32) -> DynamicImage {
     resize_pixel_crisp(img, target_w, target_h)
 }
@@ -376,11 +447,18 @@ pub fn render_image_quadrant(img: &DynamicImage, silhouette: bool) -> (usize, Ve
                     let dg = pix[i][1] as i32 - pix[j][1] as i32;
                     let db = pix[i][2] as i32 - pix[j][2] as i32;
                     let d = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
-                    if d > max_spread { max_spread = d; }
+                    if d > max_spread {
+                        max_spread = d;
+                    }
                 }
             }
             if max_spread < 260 {
-                line.push_str(&format!("\x1b[38;2;{};{};{}m█\x1b[0m", (rs / 4) as u8, (gs / 4) as u8, (bs / 4) as u8));
+                line.push_str(&format!(
+                    "\x1b[38;2;{};{};{}m█\x1b[0m",
+                    (rs / 4) as u8,
+                    (gs / 4) as u8,
+                    (bs / 4) as u8
+                ));
                 continue;
             }
 
@@ -391,9 +469,15 @@ pub fn render_image_quadrant(img: &DynamicImage, silhouette: bool) -> (usize, Ve
                 let (mut br, mut bg, mut bb, mut bc) = (0u32, 0u32, 0u32, 0u32);
                 for (i, p) in pix.iter().enumerate() {
                     if (mask & (1 << i)) != 0 {
-                        fr += p[0] as u32; fg += p[1] as u32; fb += p[2] as u32; fc += 1;
+                        fr += p[0] as u32;
+                        fg += p[1] as u32;
+                        fb += p[2] as u32;
+                        fc += 1;
                     } else {
-                        br += p[0] as u32; bg += p[1] as u32; bb += p[2] as u32; bc += 1;
+                        br += p[0] as u32;
+                        bg += p[1] as u32;
+                        bb += p[2] as u32;
+                        bc += 1;
                     }
                 }
                 let f_avg = [(fr / fc) as i32, (fg / fc) as i32, (fb / fc) as i32];
@@ -425,6 +509,7 @@ pub fn render_image_quadrant(img: &DynamicImage, silhouette: bool) -> (usize, Ve
     (cols, rows)
 }
 
+#[allow(dead_code)]
 pub fn render_image_halfblock(img: &DynamicImage, silhouette: bool) -> (usize, Vec<String>) {
     let (fw, fh) = img.dimensions();
     let mut rows = Vec::with_capacity(((fh + 1) / 2) as usize);
@@ -439,7 +524,10 @@ pub fn render_image_halfblock(img: &DynamicImage, silhouette: bool) -> (usize, V
                 (false, false) => line.push(' '),
                 (true, false) => line.push_str(&format!("\x1b[38;2;{};{};{}m▀\x1b[0m", tr, tg, tb)),
                 (false, true) => line.push_str(&format!("\x1b[38;2;{};{};{}m▄\x1b[0m", br, bg, bb)),
-                (true, true) => line.push_str(&format!("\x1b[38;2;{};{};{};48;2;{};{};{}m▀\x1b[0m", tr, tg, tb, br, bg, bb)),
+                (true, true) => line.push_str(&format!(
+                    "\x1b[38;2;{};{};{};48;2;{};{};{}m▀\x1b[0m",
+                    tr, tg, tb, br, bg, bb
+                )),
             }
         }
         rows.push(line);
@@ -450,16 +538,10 @@ pub fn render_image_halfblock(img: &DynamicImage, silhouette: bool) -> (usize, V
 fn render_rgba_lines(img: &DynamicImage, max_cols: u32, silhouette: bool) -> (usize, Vec<String>) {
     let cropped = crop_transparent_img(img);
     let (cw, ch) = cropped.dimensions();
-    let max_px_w = (max_cols.max(4)) * 2;
-    let final_img = if cw > max_px_w {
-        let raw_h = ((ch as f32 / cw.max(1) as f32) * max_px_w as f32).round().max(2.0) as u32;
-        let new_h = ((raw_h + 1) / 2) * 2;
-        resize_pixel_crisp(&cropped, max_px_w, new_h)
-    } else {
-        let even_w = ((cw + 1) / 2) * 2;
-        let even_h = ((ch + 1) / 2) * 2;
-        if even_w != cw || even_h != ch { resize_pixel_crisp(&cropped, even_w, even_h) } else { cropped }
-    };
+    let mc = max_cols.max(8) as usize;
+    let mr = (mc / 2).max(6);
+    let (px_w, px_h) = fit_quadrant_box(cw, ch, mc, mr, 1.8);
+    let final_img = resize_pixel_crisp(&cropped, px_w, px_h);
     render_image_quadrant(&final_img, silhouette)
 }
 
@@ -478,19 +560,25 @@ pub fn decode_gif_hq(bytes: &[u8], max_frames: usize) -> Vec<(DynamicImage, u64)
                 let mut raw = Vec::new();
                 let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0u32, 0u32);
                 for (i, f) in frames.into_iter().enumerate() {
-                    if i % step != 0 { continue; }
+                    if i % step != 0 {
+                        continue;
+                    }
                     let (num, den) = f.delay().numer_denom_ms();
                     let base_d = if den == 0 || num == 0 { 60 } else { (num / den) as u64 };
                     let delay = (base_d.clamp(25, 180) * step as u64).clamp(40, 220);
                     let dyn_img = DynamicImage::ImageRgba8(f.into_buffer());
                     for (x, y, p) in dyn_img.pixels() {
                         if p[3] > 20 {
-                            min_x = min_x.min(x); min_y = min_y.min(y);
-                            max_x = max_x.max(x); max_y = max_y.max(y);
+                            min_x = min_x.min(x);
+                            min_y = min_y.min(y);
+                            max_x = max_x.max(x);
+                            max_y = max_y.max(y);
                         }
                     }
                     raw.push((dyn_img, delay));
-                    if raw.len() >= max_frames { break; }
+                    if raw.len() >= max_frames {
+                        break;
+                    }
                 }
                 if !raw.is_empty() {
                     let (cx, cy, cw, ch) = if max_x >= min_x && max_y >= min_y {
@@ -515,19 +603,26 @@ fn synthesize_idle_anim(img: DynamicImage) -> Vec<(DynamicImage, u64)> {
     let (w, h) = base.dimensions();
     let pad_h = h + 2;
     let shifts: [(u32, u64); 4] = [(2, 220), (1, 135), (0, 210), (1, 135)];
-    shifts.iter().map(|&(y_off, d)| {
-        let mut canvas = RgbaImage::from_pixel(w, pad_h, Rgba([0, 0, 0, 0]));
-        for (x, y, p) in base.enumerate_pixels() {
-            if p[3] >= 40 { canvas.put_pixel(x, y + y_off, *p); }
-        }
-        (DynamicImage::ImageRgba8(canvas), d)
-    }).collect()
+    shifts
+        .iter()
+        .map(|&(y_off, d)| {
+            let mut canvas = RgbaImage::from_pixel(w, pad_h, Rgba([0, 0, 0, 0]));
+            for (x, y, p) in base.enumerate_pixels() {
+                if p[3] >= 40 {
+                    canvas.put_pixel(x, y + y_off, *p);
+                }
+            }
+            (DynamicImage::ImageRgba8(canvas), d)
+        })
+        .collect()
 }
 
 fn showdown_slug_variants(raw_slug: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_u = |s: String| {
-        if !s.is_empty() && !out.contains(&s) { out.push(s); }
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
     };
     push_u(showdown_slug(raw_slug));
 
@@ -547,16 +642,23 @@ fn showdown_slug_variants(raw_slug: &str) -> Vec<String> {
             }
         }
         let t_flat: String = t_clean.chars().filter(|c| c.is_alphanumeric()).collect();
-        if !h.is_empty() && !t_flat.is_empty() { push_u(format!("{}-{}", h, t_flat)); }
+        if !h.is_empty() && !t_flat.is_empty() {
+            push_u(format!("{}-{}", h, t_flat));
+        }
         let tail_all: String = tail.chars().filter(|c| c.is_alphanumeric()).collect();
-        if !h.is_empty() && !tail_all.is_empty() { push_u(format!("{}-{}", h, tail_all)); }
-        if !h.is_empty() && matches!(
-            tail,
-            "incarnate" | "standard" | "altered" | "land" | "normal" | "ordinary" | "plant"
-            | "aria" | "red-striped" | "midday" | "solo" | "disguised" | "amped" | "ice"
-            | "full-belly" | "single-strike" | "male" | "50" | "average" | "baile"
-            | "green-plumage" | "curly" | "two-segment" | "family-of-four" | "zero" | "teal-mask"
-        ) {
+        if !h.is_empty() && !tail_all.is_empty() {
+            push_u(format!("{}-{}", h, tail_all));
+        }
+        if !h.is_empty()
+            && matches!(
+                tail,
+                "incarnate" | "standard" | "altered" | "land" | "normal" | "ordinary" | "plant"
+                    | "aria" | "red-striped" | "midday" | "solo" | "disguised" | "amped" | "ice"
+                    | "full-belly" | "single-strike" | "male" | "50" | "average" | "baile"
+                    | "green-plumage" | "curly" | "two-segment" | "family-of-four" | "zero"
+                    | "teal-mask"
+            )
+        {
             push_u(h);
         }
     }
@@ -565,7 +667,9 @@ fn showdown_slug_variants(raw_slug: &str) -> Vec<String> {
 
 pub fn fetch_first_image(urls: &[String]) -> Option<DynamicImage> {
     for url in urls {
-        if url.is_empty() { continue; }
+        if url.is_empty() {
+            continue;
+        }
         if let Some(bytes) = fetch_cached_bytes(url) {
             if let Ok(img) = image::load_from_memory(&bytes) {
                 return Some(crop_transparent_img(&img));
@@ -575,7 +679,12 @@ pub fn fetch_first_image(urls: &[String]) -> Option<DynamicImage> {
     None
 }
 
-pub fn pixel_sprite_candidates(raw_slug: &str, primary_fallback: &str, secondary_fallback: &str, shiny: bool) -> Vec<String> {
+pub fn pixel_sprite_candidates(
+    raw_slug: &str,
+    primary_fallback: &str,
+    secondary_fallback: &str,
+    shiny: bool,
+) -> Vec<String> {
     let mut urls = Vec::new();
     for sd in showdown_slug_variants(raw_slug) {
         if shiny {
@@ -584,7 +693,9 @@ pub fn pixel_sprite_candidates(raw_slug: &str, primary_fallback: &str, secondary
             urls.push(format!("https://play.pokemonshowdown.com/sprites/gen5/{}.png", sd));
         }
     }
-    if !primary_fallback.is_empty() { urls.push(primary_fallback.to_string()); }
+    if !primary_fallback.is_empty() {
+        urls.push(primary_fallback.to_string());
+    }
     if !secondary_fallback.is_empty() && secondary_fallback != primary_fallback {
         urls.push(secondary_fallback.to_string());
     }
@@ -592,53 +703,93 @@ pub fn pixel_sprite_candidates(raw_slug: &str, primary_fallback: &str, secondary
 }
 
 #[allow(dead_code)]
-pub fn fetch_battle_frames_unified(data: &Value, back: bool, shiny: bool, max_frames: usize, prefer_2d_crisp: bool) -> Vec<(DynamicImage, u64)> {
-    let raw_slug = data["raw_slug"].as_str().filter(|s| !s.is_empty()).or_else(|| data["name"].as_str()).unwrap_or("");
+pub fn fetch_battle_frames_unified(
+    data: &Value,
+    back: bool,
+    shiny: bool,
+    max_frames: usize,
+    prefer_2d_crisp: bool,
+) -> Vec<(DynamicImage, u64)> {
+    let raw_slug = data["raw_slug"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| data["name"].as_str())
+        .unwrap_or("");
     let slugs = showdown_slug_variants(raw_slug);
     let form_id = data["form_id"].as_i64().unwrap_or(data["id"].as_i64().unwrap_or(0));
 
     if prefer_2d_crisp {
         let mut g2d: Vec<String> = Vec::new();
-        let mut push_g = |u: String| { if !u.is_empty() && !g2d.contains(&u) { g2d.push(u); } };
+        let mut push_g = |u: String| {
+            if !u.is_empty() && !g2d.contains(&u) {
+                g2d.push(u);
+            }
+        };
         if back {
             for sd in &slugs {
-                push_g(if shiny { format!("https://play.pokemonshowdown.com/sprites/gen5ani-back-shiny/{}.gif", sd) }
-                    else { format!("https://play.pokemonshowdown.com/sprites/gen5ani-back/{}.gif", sd) });
+                push_g(if shiny {
+                    format!("https://play.pokemonshowdown.com/sprites/gen5ani-back-shiny/{}.gif", sd)
+                } else {
+                    format!("https://play.pokemonshowdown.com/sprites/gen5ani-back/{}.gif", sd)
+                });
             }
         } else {
             for sd in &slugs {
-                push_g(if shiny { format!("https://play.pokemonshowdown.com/sprites/gen5ani-shiny/{}.gif", sd) }
-                    else { format!("https://play.pokemonshowdown.com/sprites/gen5ani/{}.gif", sd) });
+                push_g(if shiny {
+                    format!("https://play.pokemonshowdown.com/sprites/gen5ani-shiny/{}.gif", sd)
+                } else {
+                    format!("https://play.pokemonshowdown.com/sprites/gen5ani/{}.gif", sd)
+                });
             }
             if !shiny {
-                if let Some(u) = data["animated_sprite"].as_str().filter(|s| !s.is_empty()) { push_g(u.to_string()); }
+                if let Some(u) = data["animated_sprite"].as_str().filter(|s| !s.is_empty()) {
+                    push_g(u.to_string());
+                }
             }
         }
         for url in g2d {
             if let Some(bytes) = fetch_cached_bytes(&url) {
                 let frames = decode_gif_hq(&bytes, max_frames);
-                if frames.len() > 1 { return frames; }
+                if frames.len() > 1 {
+                    return frames;
+                }
             }
         }
 
         let mut s2d: Vec<String> = Vec::new();
-        let mut push_s = |u: String| { if !u.is_empty() && !s2d.contains(&u) { s2d.push(u); } };
+        let mut push_s = |u: String| {
+            if !u.is_empty() && !s2d.contains(&u) {
+                s2d.push(u);
+            }
+        };
         if back {
             for sd in &slugs {
-                push_s(if shiny { format!("https://play.pokemonshowdown.com/sprites/gen5-back-shiny/{}.png", sd) }
-                    else { format!("https://play.pokemonshowdown.com/sprites/gen5-back/{}.png", sd) });
+                push_s(if shiny {
+                    format!("https://play.pokemonshowdown.com/sprites/gen5-back-shiny/{}.png", sd)
+                } else {
+                    format!("https://play.pokemonshowdown.com/sprites/gen5-back/{}.png", sd)
+                });
             }
-            push_s(if shiny { format!("https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/shiny/{}.png", form_id) }
-                else { format!("https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/{}.png", form_id) });
+            push_s(if shiny {
+                format!("https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/shiny/{}.png", form_id)
+            } else {
+                format!("https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/{}.png", form_id)
+            });
             if let Some(img) = fetch_first_image(&s2d) {
                 return synthesize_idle_anim(img);
             }
             let mut front_2d: Vec<String> = Vec::new();
             for sd in &slugs {
-                front_2d.push(if shiny { format!("https://play.pokemonshowdown.com/sprites/gen5-shiny/{}.png", sd) }
-                    else { format!("https://play.pokemonshowdown.com/sprites/gen5/{}.png", sd) });
+                front_2d.push(if shiny {
+                    format!("https://play.pokemonshowdown.com/sprites/gen5-shiny/{}.png", sd)
+                } else {
+                    format!("https://play.pokemonshowdown.com/sprites/gen5/{}.png", sd)
+                });
             }
-            if let Some(u) = data[if shiny { "shiny_sprite" } else { "normal_sprite" }].as_str().filter(|s| !s.is_empty()) {
+            if let Some(u) = data[if shiny { "shiny_sprite" } else { "normal_sprite" }]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
                 front_2d.push(u.to_string());
             }
             if let Some(img) = fetch_first_image(&front_2d) {
@@ -646,10 +797,16 @@ pub fn fetch_battle_frames_unified(data: &Value, back: bool, shiny: bool, max_fr
             }
         } else {
             for sd in &slugs {
-                push_s(if shiny { format!("https://play.pokemonshowdown.com/sprites/gen5-shiny/{}.png", sd) }
-                    else { format!("https://play.pokemonshowdown.com/sprites/gen5/{}.png", sd) });
+                push_s(if shiny {
+                    format!("https://play.pokemonshowdown.com/sprites/gen5-shiny/{}.png", sd)
+                } else {
+                    format!("https://play.pokemonshowdown.com/sprites/gen5/{}.png", sd)
+                });
             }
-            if let Some(u) = data[if shiny { "shiny_sprite" } else { "normal_sprite" }].as_str().filter(|s| !s.is_empty()) {
+            if let Some(u) = data[if shiny { "shiny_sprite" } else { "normal_sprite" }]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
                 push_s(u.to_string());
             }
             if let Some(img) = fetch_first_image(&s2d) {
@@ -659,53 +816,103 @@ pub fn fetch_battle_frames_unified(data: &Value, back: bool, shiny: bool, max_fr
     }
 
     let mut gif_urls: Vec<String> = Vec::new();
-    let mut push_g = |u: String| { if !u.is_empty() && !gif_urls.contains(&u) { gif_urls.push(u); } };
+    let mut push_g = |u: String| {
+        if !u.is_empty() && !gif_urls.contains(&u) {
+            gif_urls.push(u);
+        }
+    };
     if back {
         if shiny {
-            for sd in &slugs { push_g(format!("https://play.pokemonshowdown.com/sprites/gen5ani-back-shiny/{}.gif", sd)); }
-            for sd in &slugs { push_g(format!("https://play.pokemonshowdown.com/sprites/ani-back-shiny/{}.gif", sd)); }
+            for sd in &slugs {
+                push_g(format!("https://play.pokemonshowdown.com/sprites/gen5ani-back-shiny/{}.gif", sd));
+            }
+            for sd in &slugs {
+                push_g(format!("https://play.pokemonshowdown.com/sprites/ani-back-shiny/{}.gif", sd));
+            }
         } else {
-            for sd in &slugs { push_g(format!("https://play.pokemonshowdown.com/sprites/gen5ani-back/{}.gif", sd)); }
-            for sd in &slugs { push_g(format!("https://play.pokemonshowdown.com/sprites/ani-back/{}.gif", sd)); }
+            for sd in &slugs {
+                push_g(format!("https://play.pokemonshowdown.com/sprites/gen5ani-back/{}.gif", sd));
+            }
+            for sd in &slugs {
+                push_g(format!("https://play.pokemonshowdown.com/sprites/ani-back/{}.gif", sd));
+            }
         }
     }
     if shiny {
-        for sd in &slugs { push_g(format!("https://play.pokemonshowdown.com/sprites/gen5ani-shiny/{}.gif", sd)); }
-        for sd in &slugs { push_g(format!("https://play.pokemonshowdown.com/sprites/ani-shiny/{}.gif", sd)); }
-    } else {
-        for sd in &slugs { push_g(format!("https://play.pokemonshowdown.com/sprites/gen5ani/{}.gif", sd)); }
-        if !back {
-            if let Some(u) = data["animated_sprite"].as_str().filter(|s| !s.is_empty()) { push_g(u.to_string()); }
+        for sd in &slugs {
+            push_g(format!("https://play.pokemonshowdown.com/sprites/gen5ani-shiny/{}.gif", sd));
         }
-        for sd in &slugs { push_g(format!("https://play.pokemonshowdown.com/sprites/ani/{}.gif", sd)); }
+        for sd in &slugs {
+            push_g(format!("https://play.pokemonshowdown.com/sprites/ani-shiny/{}.gif", sd));
+        }
+    } else {
+        for sd in &slugs {
+            push_g(format!("https://play.pokemonshowdown.com/sprites/gen5ani/{}.gif", sd));
+        }
+        if !back {
+            if let Some(u) = data["animated_sprite"].as_str().filter(|s| !s.is_empty()) {
+                push_g(u.to_string());
+            }
+        }
+        for sd in &slugs {
+            push_g(format!("https://play.pokemonshowdown.com/sprites/ani/{}.gif", sd));
+        }
     }
 
     for url in gif_urls {
         if let Some(bytes) = fetch_cached_bytes(&url) {
             let frames = decode_gif_hq(&bytes, max_frames);
-            if frames.len() > 1 { return frames; }
+            if frames.len() > 1 {
+                return frames;
+            }
         }
     }
 
     let mut static_urls: Vec<String> = Vec::new();
-    let mut push_s = |u: String| { if !u.is_empty() && !static_urls.contains(&u) { static_urls.push(u); } };
+    let mut push_s = |u: String| {
+        if !u.is_empty() && !static_urls.contains(&u) {
+            static_urls.push(u);
+        }
+    };
     if back {
         if shiny {
-            for sd in &slugs { push_s(format!("https://play.pokemonshowdown.com/sprites/gen5-back-shiny/{}.png", sd)); }
-            push_s(format!("https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/shiny/{}.png", form_id));
+            for sd in &slugs {
+                push_s(format!("https://play.pokemonshowdown.com/sprites/gen5-back-shiny/{}.png", sd));
+            }
+            push_s(format!(
+                "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/shiny/{}.png",
+                form_id
+            ));
         } else {
-            for sd in &slugs { push_s(format!("https://play.pokemonshowdown.com/sprites/gen5-back/{}.png", sd)); }
-            push_s(format!("https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/{}.png", form_id));
+            for sd in &slugs {
+                push_s(format!("https://play.pokemonshowdown.com/sprites/gen5-back/{}.png", sd));
+            }
+            push_s(format!(
+                "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/{}.png",
+                form_id
+            ));
         }
     }
     if shiny {
-        for sd in &slugs { push_s(format!("https://play.pokemonshowdown.com/sprites/gen5-shiny/{}.png", sd)); }
-        if let Some(u) = data["shiny_sprite"].as_str() { push_s(u.to_string()); }
-        if let Some(u) = data["hd_artwork_shiny"].as_str() { push_s(u.to_string()); }
+        for sd in &slugs {
+            push_s(format!("https://play.pokemonshowdown.com/sprites/gen5-shiny/{}.png", sd));
+        }
+        if let Some(u) = data["shiny_sprite"].as_str() {
+            push_s(u.to_string());
+        }
+        if let Some(u) = data["hd_artwork_shiny"].as_str() {
+            push_s(u.to_string());
+        }
     } else {
-        for sd in &slugs { push_s(format!("https://play.pokemonshowdown.com/sprites/gen5/{}.png", sd)); }
-        if let Some(u) = data["normal_sprite"].as_str() { push_s(u.to_string()); }
-        if let Some(u) = data["hd_artwork"].as_str() { push_s(u.to_string()); }
+        for sd in &slugs {
+            push_s(format!("https://play.pokemonshowdown.com/sprites/gen5/{}.png", sd));
+        }
+        if let Some(u) = data["normal_sprite"].as_str() {
+            push_s(u.to_string());
+        }
+        if let Some(u) = data["hd_artwork"].as_str() {
+            push_s(u.to_string());
+        }
     }
 
     if let Some(img) = fetch_first_image(&static_urls) {
@@ -714,36 +921,50 @@ pub fn fetch_battle_frames_unified(data: &Value, back: bool, shiny: bool, max_fr
     vec![]
 }
 
-pub fn fetch_animated_form_frames(data: &Value, back: bool, shiny: bool, max_frames: usize) -> Vec<(DynamicImage, u64)> {
+pub fn fetch_animated_form_frames(
+    data: &Value,
+    back: bool,
+    shiny: bool,
+    max_frames: usize,
+) -> Vec<(DynamicImage, u64)> {
     let prefer_2d = detect_terminal_gfx().is_none();
     fetch_battle_frames_unified(data, back, shiny, max_frames, prefer_2d)
 }
 
 pub fn vs_emblem(max_w: usize, max_h: usize) -> (usize, Vec<&'static str>) {
     if max_w >= 17 && max_h >= 11 {
-        (15, vec![
-            "██   ██  ██████",
-            "██   ██ ██     ",
-            "██   ██ ██     ",
-            "██   ██  █████ ",
-            " ██ ██       ██",
-            "  ███        ██",
-            "   █    ██████ ",
-        ])
+        (
+            15,
+            vec![
+                "██   ██  ██████",
+                "██   ██ ██     ",
+                "██   ██ ██     ",
+                "██   ██  █████ ",
+                " ██ ██       ██",
+                "  ███        ██",
+                "   █    ██████ ",
+            ],
+        )
     } else if max_w >= 13 && max_h >= 7 {
-        (11, vec![
-            "█   █ █████",
-            "█   █ █    ",
-            "█   █ █████",
-            " █ █      █",
-            "  █   █████",
-        ])
+        (
+            11,
+            vec![
+                "█   █ █████",
+                "█   █ █    ",
+                "█   █ █████",
+                " █ █      █",
+                "  █   █████",
+            ],
+        )
     } else if max_w >= 10 && max_h >= 3 {
-        (10, vec![
-            "█   █ █▀▀▀",
-            "▀▄ ▄▀ ▀▀▀█",
-            " ▀▄▀  ▄▄▄█",
-        ])
+        (
+            10,
+            vec![
+                "█   █ █▀▀▀",
+                "▀▄ ▄▀ ▀▀▀█",
+                " ▀▄▀  ▄▄▄█",
+            ],
+        )
     } else {
         (6, vec!["◄ VS ►"])
     }
@@ -751,9 +972,15 @@ pub fn vs_emblem(max_w: usize, max_h: usize) -> (usize, Vec<&'static str>) {
 
 #[allow(dead_code)]
 pub fn print_sprite_grid(sprites: &[(String, usize, Vec<String>)], theme: Theme) {
-    if sprites.is_empty() { return; }
+    if sprites.is_empty() {
+        return;
+    }
     let tw = term_width();
-    let max_sprite_w = sprites.iter().map(|(l, w, _)| (*w).max(l.chars().count())).max().unwrap_or(32);
+    let max_sprite_w = sprites
+        .iter()
+        .map(|(l, w, _)| (*w).max(l.chars().count()))
+        .max()
+        .unwrap_or(32);
     let cell_w = max_sprite_w.min(tw.saturating_sub(4)).max(24);
     let gap = if tw >= 120 { 6 } else { 4 };
     let cols = ((tw.saturating_sub(4)) / (cell_w + gap)).max(1);
@@ -763,7 +990,9 @@ pub fn print_sprite_grid(sprites: &[(String, usize, Vec<String>)], theme: Theme)
             let c = if i % 2 == 0 { theme.primary } else { theme.secondary };
             println!("{}\n", center_str(label, tw).truecolor(c.0, c.1, c.2).bold());
             let left_p = " ".repeat(tw.saturating_sub(*sw) / 2);
-            for line in lines { println!("{}{}", left_p, line); }
+            for line in lines {
+                println!("{}{}", left_p, line);
+            }
             println!();
         }
         return;
@@ -776,7 +1005,9 @@ pub fn print_sprite_grid(sprites: &[(String, usize, Vec<String>)], theme: Theme)
         for (i, (label, _, _)) in chunk.iter().enumerate() {
             let c = if i % 2 == 0 { theme.primary } else { theme.secondary };
             print!("{}", center_str(label, cell_w).truecolor(c.0, c.1, c.2).bold());
-            if i + 1 < chunk.len() { print!("{}", " ".repeat(gap)); }
+            if i + 1 < chunk.len() {
+                print!("{}", " ".repeat(gap));
+            }
         }
         println!("\n");
         let max_h = chunk.iter().map(|(_, _, lines)| lines.len()).max().unwrap_or(0);
@@ -784,12 +1015,20 @@ pub fn print_sprite_grid(sprites: &[(String, usize, Vec<String>)], theme: Theme)
             print!("{}", margin);
             for (ci, (_, sw, lines)) in chunk.iter().enumerate() {
                 let top_pad = max_h - lines.len();
-                if row_i < top_pad { print!("{}", " ".repeat(cell_w)); }
-                else {
+                if row_i < top_pad {
+                    print!("{}", " ".repeat(cell_w));
+                } else {
                     let lp = (cell_w.saturating_sub(*sw)) / 2;
-                    print!("{}{}{}", " ".repeat(lp), lines[row_i - top_pad], " ".repeat(cell_w.saturating_sub(*sw + lp)));
+                    print!(
+                        "{}{}{}",
+                        " ".repeat(lp),
+                        lines[row_i - top_pad],
+                        " ".repeat(cell_w.saturating_sub(*sw + lp))
+                    );
                 }
-                if ci + 1 < chunk.len() { print!("{}", " ".repeat(gap)); }
+                if ci + 1 < chunk.len() {
+                    print!("{}", " ".repeat(gap));
+                }
             }
             println!();
         }
@@ -799,8 +1038,14 @@ pub fn print_sprite_grid(sprites: &[(String, usize, Vec<String>)], theme: Theme)
 
 #[allow(dead_code)]
 pub fn print_vs_sprites(
-    l1: &str, w1: usize, lines1: &[String], c1: Rgb,
-    l2: &str, w2: usize, lines2: &[String], c2: Rgb,
+    l1: &str,
+    w1: usize,
+    lines1: &[String],
+    c1: Rgb,
+    l2: &str,
+    w2: usize,
+    lines2: &[String],
+    c2: Rgb,
 ) {
     let tw = term_width();
     let gold = (255, 215, 70);
@@ -824,17 +1069,23 @@ pub fn print_vs_sprites(
         let vs_start = (max_h.saturating_sub(vs_badge.len())) / 2;
         for r in 0..max_h {
             let (p1_top, p2_top) = (max_h - lines1.len(), max_h - lines2.len());
-            let s1 = if r < p1_top { " ".repeat(cell1) } else {
+            let s1 = if r < p1_top {
+                " ".repeat(cell1)
+            } else {
                 let lp = (cell1.saturating_sub(w1)) / 2;
                 format!("{}{}{}", " ".repeat(lp), lines1[r - p1_top], " ".repeat(cell1.saturating_sub(w1 + lp)))
             };
-            let s2 = if r < p2_top { " ".repeat(cell2) } else {
+            let s2 = if r < p2_top {
+                " ".repeat(cell2)
+            } else {
                 let lp = (cell2.saturating_sub(w2)) / 2;
                 format!("{}{}{}", " ".repeat(lp), lines2[r - p2_top], " ".repeat(cell2.saturating_sub(w2 + lp)))
             };
             let mid = if r >= vs_start && r < vs_start + vs_badge.len() {
                 vs_badge[r - vs_start].truecolor(gold.0, gold.1, gold.2).bold().to_string()
-            } else { " ".repeat(vs_w) };
+            } else {
+                " ".repeat(vs_w)
+            };
             println!("{}{}  {}  {}", margin, s1, mid, s2);
         }
         println!();
@@ -842,18 +1093,26 @@ pub fn print_vs_sprites(
         let (_, stack_badge) = vs_emblem(tw.saturating_sub(4), 7);
         println!("{}\n", center_str(l1, tw).truecolor(c1.0, c1.1, c1.2).bold());
         let lp1 = " ".repeat(tw.saturating_sub(w1) / 2);
-        for l in lines1 { println!("{}{}", lp1, l); }
+        for l in lines1 {
+            println!("{}{}", lp1, l);
+        }
         println!();
-        for row in stack_badge { println!("{}", center_str(row, tw).truecolor(gold.0, gold.1, gold.2).bold()); }
+        for row in stack_badge {
+            println!("{}", center_str(row, tw).truecolor(gold.0, gold.1, gold.2).bold());
+        }
         println!();
         println!("{}\n", center_str(l2, tw).truecolor(c2.0, c2.1, c2.2).bold());
         let lp2 = " ".repeat(tw.saturating_sub(w2) / 2);
-        for l in lines2 { println!("{}{}", lp2, l); }
+        for l in lines2 {
+            println!("{}{}", lp2, l);
+        }
         println!();
     }
 }
 
-struct AnimGuard { used_stty: bool }
+struct AnimGuard {
+    used_stty: bool,
+}
 
 impl AnimGuard {
     fn enter() -> Self {
@@ -863,9 +1122,14 @@ impl AnimGuard {
             #[cfg(unix)]
             {
                 use std::process::{Command, Stdio};
-                used_stty = Command::new("stty").args(["-icanon", "-echo", "min", "1", "time", "0"])
-                    .stdin(Stdio::inherit()).stdout(Stdio::null()).stderr(Stdio::null())
-                    .status().map(|s| s.success()).unwrap_or(false);
+                used_stty = Command::new("stty")
+                    .args(["-icanon", "-echo", "min", "1", "time", "0"])
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
             }
         }
         let mut out = io::stdout();
@@ -882,7 +1146,12 @@ impl Drop for AnimGuard {
             #[cfg(unix)]
             {
                 use std::process::{Command, Stdio};
-                let _ = Command::new("stty").arg("sane").stdin(Stdio::inherit()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                let _ = Command::new("stty")
+                    .arg("sane")
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
             }
         }
         let mut out = io::stdout();
@@ -893,12 +1162,16 @@ impl Drop for AnimGuard {
 
 fn encode_sixel_core(img: &RgbaImage, opaque_bg: Option<Rgb>) -> String {
     let (w, h) = img.dimensions();
-    if w == 0 || h == 0 { return String::new(); }
+    if w == 0 || h == 0 {
+        return String::new();
+    }
     let h_enc = if opaque_bg.is_some() { ((h + 5) / 6) * 6 } else { h };
 
     let mut sums = vec![(0u64, 0u64, 0u64, 0u32); 32768];
     for p in img.pixels() {
-        if p[3] < 40 { continue; }
+        if p[3] < 40 {
+            continue;
+        }
         let idx = (((p[0] as usize) >> 3) << 10) | (((p[1] as usize) >> 3) << 5) | ((p[2] as usize) >> 3);
         let e = &mut sums[idx];
         e.0 += p[0] as u64;
@@ -909,29 +1182,50 @@ fn encode_sixel_core(img: &RgbaImage, opaque_bg: Option<Rgb>) -> String {
 
     let mut initial: Vec<(u8, u8, u8, u32)> = Vec::new();
     for &(rs, gs, bs, c) in &sums {
-        if c > 0 { initial.push(((rs / c as u64) as u8, (gs / c as u64) as u8, (bs / c as u64) as u8, c)); }
+        if c > 0 {
+            initial.push(((rs / c as u64) as u8, (gs / c as u64) as u8, (bs / c as u64) as u8, c));
+        }
     }
-    if initial.is_empty() && opaque_bg.is_none() { return String::new(); }
+    if initial.is_empty() && opaque_bg.is_none() {
+        return String::new();
+    }
 
     let max_fg = if opaque_bg.is_some() { 254usize } else { 255usize };
     let mut boxes: Vec<Vec<(u8, u8, u8, u32)>> = if initial.is_empty() { vec![] } else { vec![initial] };
     while boxes.len() < max_fg {
         let (mut best_bi, mut best_score, mut best_ch) = (None, 0u64, 0u8);
         for (bi, b) in boxes.iter().enumerate() {
-            if b.len() <= 1 { continue; }
+            if b.len() <= 1 {
+                continue;
+            }
             let (mut r0, mut r1, mut g0, mut g1, mut b0, mut b1) = (255u8, 0u8, 255u8, 0u8, 255u8, 0u8);
             let mut tot = 0u64;
             for &(r, g, bl, c) in b {
-                r0 = r0.min(r); r1 = r1.max(r);
-                g0 = g0.min(g); g1 = g1.max(g);
-                b0 = b0.min(bl); b1 = b1.max(bl);
+                r0 = r0.min(r);
+                r1 = r1.max(r);
+                g0 = g0.min(g);
+                g1 = g1.max(g);
+                b0 = b0.min(bl);
+                b1 = b1.max(bl);
                 tot += c as u64;
             }
             let (dr, dg, db) = ((r1 - r0) as u64, (g1 - g0) as u64, (b1 - b0) as u64);
-            let (max_d, ch) = if dr >= dg && dr >= db { (dr, 0) } else if dg >= db { (dg, 1) } else { (db, 2) };
-            if max_d == 0 { continue; }
+            let (max_d, ch) = if dr >= dg && dr >= db {
+                (dr, 0)
+            } else if dg >= db {
+                (dg, 1)
+            } else {
+                (db, 2)
+            };
+            if max_d == 0 {
+                continue;
+            }
             let score = max_d * (tot + 32);
-            if score > best_score { best_score = score; best_bi = Some(bi); best_ch = ch; }
+            if score > best_score {
+                best_score = score;
+                best_bi = Some(bi);
+                best_ch = ch;
+            }
         }
         let Some(bi) = best_bi else { break; };
         let b = &mut boxes[bi];
@@ -944,33 +1238,53 @@ fn encode_sixel_core(img: &RgbaImage, opaque_bg: Option<Rgb>) -> String {
         let (mut acc, mut mid) = (0u64, 1usize);
         for (i, x) in b.iter().enumerate() {
             acc += x.3 as u64;
-            if acc >= half { mid = (i + 1).clamp(1, b.len() - 1); break; }
+            if acc >= half {
+                mid = (i + 1).clamp(1, b.len() - 1);
+                break;
+            }
         }
         let right = b.split_off(mid);
         boxes.push(right);
     }
 
     let mut palette: Vec<(u8, u8, u8)> = Vec::with_capacity(boxes.len() + 1);
-    let fg_offset: usize = if let Some(bg) = opaque_bg { palette.push(bg); 1 } else { 0 };
+    let fg_offset: usize = if let Some(bg) = opaque_bg {
+        palette.push(bg);
+        1
+    } else {
+        0
+    };
     for b in &boxes {
         let (mut rs, mut gs, mut bs, mut tot) = (0u64, 0u64, 0u64, 0u64);
         for &(r, g, bl, c) in b {
             let cw = c as u64;
-            rs += r as u64 * cw; gs += g as u64 * cw; bs += bl as u64 * cw; tot += cw;
+            rs += r as u64 * cw;
+            gs += g as u64 * cw;
+            bs += bl as u64 * cw;
+            tot += cw;
         }
-        if tot > 0 { palette.push(((rs / tot) as u8, (gs / tot) as u8, (bs / tot) as u8)); }
+        if tot > 0 {
+            palette.push(((rs / tot) as u8, (gs / tot) as u8, (bs / tot) as u8));
+        }
     }
-    if palette.is_empty() { return String::new(); }
+    if palette.is_empty() {
+        return String::new();
+    }
 
     let mut lut = vec![0u8; 32768];
     for (idx, &(rs, gs, bs, c)) in sums.iter().enumerate() {
-        if c == 0 { continue; }
+        if c == 0 {
+            continue;
+        }
         let (r, g, b) = ((rs / c as u64) as i32, (gs / c as u64) as i32, (bs / c as u64) as i32);
         let (mut best_i, mut best_d) = (fg_offset as u8, i32::MAX);
         for (pi, &(pr, pg, pb)) in palette.iter().enumerate().skip(fg_offset) {
             let (dr, dg, db) = (r - pr as i32, g - pg as i32, b - pb as i32);
             let d = dr * dr + dg * dg + db * db;
-            if d < best_d { best_d = d; best_i = pi as u8; }
+            if d < best_d {
+                best_d = d;
+                best_i = pi as u8;
+            }
         }
         lut[idx] = best_i;
     }
@@ -979,7 +1293,13 @@ fn encode_sixel_core(img: &RgbaImage, opaque_bg: Option<Rgb>) -> String {
     let mut out = String::with_capacity((w * h_enc / 2) as usize);
     out.push_str(&format!("\x1bP0;1q\"1;1;{};{}", w, h_enc));
     for (i, &(r, g, b)) in palette.iter().enumerate() {
-        out.push_str(&format!("#{};2;{};{};{}", i, (r as u32 * 100 + 127) / 255, (g as u32 * 100 + 127) / 255, (b as u32 * 100 + 127) / 255));
+        out.push_str(&format!(
+            "#{};2;{};{};{}",
+            i,
+            (r as u32 * 100 + 127) / 255,
+            (g as u32 * 100 + 127) / 255,
+            (b as u32 * 100 + 127) / 255
+        ));
     }
 
     for band_y in (0..h_enc).step_by(6) {
@@ -990,13 +1310,17 @@ fn encode_sixel_core(img: &RgbaImage, opaque_bg: Option<Rgb>) -> String {
             let mut col_len = 0usize;
             for bit in 0..6u32 {
                 let y = band_y + bit;
-                if y >= h_enc { break; }
+                if y >= h_enc {
+                    break;
+                }
                 let ci_opt = if y < h {
                     let p = img.get_pixel(x, y);
                     if p[3] < 40 {
                         if opaque_bg.is_some() { Some(0usize) } else { None }
                     } else {
-                        let cell = (((p[0] as usize) >> 3) << 10) | (((p[1] as usize) >> 3) << 5) | ((p[2] as usize) >> 3);
+                        let cell = (((p[0] as usize) >> 3) << 10)
+                            | (((p[1] as usize) >> 3) << 5)
+                            | ((p[2] as usize) >> 3);
                         Some(lut[cell] as usize)
                     }
                 } else if opaque_bg.is_some() {
@@ -1008,16 +1332,30 @@ fn encode_sixel_core(img: &RgbaImage, opaque_bg: Option<Rgb>) -> String {
                 let mask = 1u8 << bit;
                 let mut found = false;
                 for e in col_entries[..col_len].iter_mut() {
-                    if e.0 == ci { e.1 |= mask; found = true; break; }
+                    if e.0 == ci {
+                        e.1 |= mask;
+                        found = true;
+                        break;
+                    }
                 }
-                if !found { col_entries[col_len] = (ci, mask); col_len += 1; }
+                if !found {
+                    col_entries[col_len] = (ci, mask);
+                    col_len += 1;
+                }
             }
-            for &(ci, mask) in &col_entries[..col_len] { used[ci] = true; rows[ci].push((x, mask)); }
+            for &(ci, mask) in &col_entries[..col_len] {
+                used[ci] = true;
+                rows[ci].push((x, mask));
+            }
         }
         let mut first = true;
         for c in 0..n_col {
-            if !used[c] { continue; }
-            if !first { out.push('$'); }
+            if !used[c] {
+                continue;
+            }
+            if !first {
+                out.push('$');
+            }
             first = false;
             out.push_str(&format!("#{}", c));
             let rlist = &rows[c];
@@ -1026,15 +1364,29 @@ fn encode_sixel_core(img: &RgbaImage, opaque_bg: Option<Rgb>) -> String {
                 let (x, mask) = rlist[idx_r];
                 if x > cx {
                     let gap = x - cx;
-                    if gap > 3 { out.push_str(&format!("!{}?", gap)); } else { for _ in 0..gap { out.push('?'); } }
+                    if gap > 3 {
+                        out.push_str(&format!("!{}?", gap));
+                    } else {
+                        for _ in 0..gap {
+                            out.push('?');
+                        }
+                    }
                 }
                 let mut run = 1u32;
                 while idx_r + (run as usize) < rlist.len()
                     && rlist[idx_r + (run as usize)].0 == x + run
                     && rlist[idx_r + (run as usize)].1 == mask
-                { run += 1; }
+                {
+                    run += 1;
+                }
                 let ch = (63 + mask) as char;
-                if run > 3 { out.push_str(&format!("!{}{}", run, ch)); } else { for _ in 0..run { out.push(ch); } }
+                if run > 3 {
+                    out.push_str(&format!("!{}{}", run, ch));
+                } else {
+                    for _ in 0..run {
+                        out.push(ch);
+                    }
+                }
                 cx = x + run;
                 idx_r += run as usize;
             }
@@ -1095,48 +1447,57 @@ pub fn bake_gfx_anim_frames(
 
     let bg: Rgb = if env::var("WT_SESSION").is_ok() { (12, 12, 12) } else { (0, 0, 0) };
     let encoded: Vec<(String, u64)> = thread::scope(|s| {
-        let hs: Vec<_> = frames.iter().map(|(im, delay)| {
-            let d = *delay;
-            s.spawn(move || {
-                let mut resized = if pixel_art {
-                    scale_pixel_art_for_gfx(im, max_px_w, max_px_h)
-                } else {
-                    let (iw, ih) = im.dimensions();
-                    if iw <= 128 && ih <= 128 {
+        let hs: Vec<_> = frames
+            .iter()
+            .map(|(im, delay)| {
+                let d = *delay;
+                s.spawn(move || {
+                    let mut resized = if pixel_art {
                         scale_pixel_art_for_gfx(im, max_px_w, max_px_h)
                     } else {
-                        im.resize(max_px_w, max_px_h, FilterType::Lanczos3).to_rgba8()
+                        let (iw, ih) = im.dimensions();
+                        if iw <= 128 && ih <= 128 {
+                            scale_pixel_art_for_gfx(im, max_px_w, max_px_h)
+                        } else {
+                            im.resize(max_px_w, max_px_h, FilterType::Lanczos3).to_rgba8()
+                        }
+                    };
+                    if resized.width() != rw || resized.height() != rh {
+                        resized = DynamicImage::ImageRgba8(resized)
+                            .resize_exact(rw, rh, if pixel_art { FilterType::Nearest } else { FilterType::Lanczos3 })
+                            .to_rgba8();
                     }
-                };
-                if resized.width() != rw || resized.height() != rh {
-                    resized = DynamicImage::ImageRgba8(resized)
-                        .resize_exact(rw, rh, if pixel_art { FilterType::Nearest } else { FilterType::Lanczos3 })
-                        .to_rgba8();
-                }
-                let payload = if is_kitty {
-                    let mut png_buf = Vec::new();
-                    let mut out = String::new();
-                    if DynamicImage::ImageRgba8(resized).write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png).is_ok() {
-                        let b64 = STANDARD.encode(&png_buf);
-                        let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
-                        out.push_str("\x1b_Ga=d,d=i,i=77,q=2\x1b\\");
-                        for (i, ch) in chunks.iter().enumerate() {
-                            let more = usize::from(i + 1 < chunks.len());
-                            let st = std::str::from_utf8(ch).unwrap_or("");
-                            if i == 0 {
-                                out.push_str(&format!("\x1b_Ga=T,f=100,i=77,q=2,c={},r={},m={};{}\x1b\\", used_cols, used_rows, more, st));
-                            } else {
-                                out.push_str(&format!("\x1b_Gm={};{}\x1b\\", more, st));
+                    let payload = if is_kitty {
+                        let mut png_buf = Vec::new();
+                        let mut out = String::new();
+                        if DynamicImage::ImageRgba8(resized)
+                            .write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png)
+                            .is_ok()
+                        {
+                            let b64 = STANDARD.encode(&png_buf);
+                            let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
+                            out.push_str("\x1b_Ga=d,d=i,i=77,q=2\x1b\\");
+                            for (i, ch) in chunks.iter().enumerate() {
+                                let more = usize::from(i + 1 < chunks.len());
+                                let st = std::str::from_utf8(ch).unwrap_or("");
+                                if i == 0 {
+                                    out.push_str(&format!(
+                                        "\x1b_Ga=T,f=100,i=77,q=2,c={},r={},m={};{}\x1b\\",
+                                        used_cols, used_rows, more, st
+                                    ));
+                                } else {
+                                    out.push_str(&format!("\x1b_Gm={};{}\x1b\\", more, st));
+                                }
                             }
                         }
-                    }
-                    out
-                } else {
-                    encode_sixel_opaque(&resized, bg)
-                };
-                (payload, d)
+                        out
+                    } else {
+                        encode_sixel_opaque(&resized, bg)
+                    };
+                    (payload, d)
+                })
             })
-        }).collect();
+            .collect();
         hs.into_iter().filter_map(|h| h.join().ok()).filter(|(p, _)| !p.is_empty()).collect()
     });
     (used_cols, used_rows, encoded)
@@ -1144,39 +1505,66 @@ pub fn bake_gfx_anim_frames(
 
 pub fn play_animated_sprite(data: &Value, infinite: bool, shiny: bool) {
     let name = data["name"].as_str().unwrap_or("UNKNOWN");
+    let height_m = data["height"].as_f64().unwrap_or(1.5) as f32;
     let cropped_frames = fetch_animated_form_frames(data, false, shiny, 40);
     if cropped_frames.is_empty() {
         eprintln!("  {}", "No sprite available for this Pokemon form.".yellow());
         return;
     }
 
-    let types: Vec<String> = data["types"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
-    let theme = if shiny { Theme { primary: (255, 215, 70), secondary: (255, 120, 220) } } else { theme_for_types(&types) };
+    let types: Vec<String> = data["types"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    let theme = if shiny {
+        Theme { primary: (255, 215, 70), secondary: (255, 120, 220) }
+    } else {
+        theme_for_types(&types)
+    };
     let shiny_lbl = if shiny { " [SHINY]" } else { "" };
-    let header_txt = if infinite { format!("{}{} (INFINITE | Q or Ctrl+C)", name, shiny_lbl) } else { format!("{}{} (10s | Q or Ctrl+C)", name, shiny_lbl) };
+    let header_txt = if infinite {
+        format!("{}{} (INFINITE | Q or Ctrl+C)", name, shiny_lbl)
+    } else {
+        format!("{}{} (10s | Q or Ctrl+C)", name, shiny_lbl)
+    };
 
     if let Some((is_kitty, is_sixel)) = detect_terminal_gfx() {
         let _guard = AnimGuard::enter();
         let mut stdout = io::stdout();
         let (mut tw, mut th) = current_term_dims();
-        let (mut uc, mut ur, mut baked) = bake_gfx_anim_frames(&cropped_frames, tw.saturating_sub(4), th.saturating_sub(4), is_kitty, is_sixel, true);
-        let mut header_line = center_str(&header_txt, tw).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold().to_string();
+        let (mut uc, mut ur, mut baked) =
+            bake_gfx_anim_frames(&cropped_frames, tw.saturating_sub(4), th.saturating_sub(4), is_kitty, is_sixel, true);
+        let mut header_line = center_str(&header_txt, tw)
+            .truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
+            .bold()
+            .to_string();
         let _ = write!(stdout, "\x1b[2J\x1b[1;1H{}\x1b[K", header_line);
         let _ = stdout.flush();
 
         let (start, limit) = (Instant::now(), Duration::from_secs(10));
         let mut idx = 0usize;
         'gfx_anim: loop {
-            if !infinite && start.elapsed() >= limit { break; }
+            if !infinite && start.elapsed() >= limit {
+                break;
+            }
             let (cur_tw, cur_th) = current_term_dims();
             if cur_tw != tw || cur_th != th {
-                tw = cur_tw; th = cur_th;
-                (uc, ur, baked) = bake_gfx_anim_frames(&cropped_frames, tw.saturating_sub(4), th.saturating_sub(4), is_kitty, is_sixel, true);
-                header_line = center_str(&header_txt, tw).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold().to_string();
+                tw = cur_tw;
+                th = cur_th;
+                (uc, ur, baked) =
+                    bake_gfx_anim_frames(&cropped_frames, tw.saturating_sub(4), th.saturating_sub(4), is_kitty, is_sixel, true);
+                header_line = center_str(&header_txt, tw)
+                    .truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
+                    .bold()
+                    .to_string();
                 let _ = write!(stdout, "\x1b_Ga=d,d=A\x1b\\\x1b[2J\x1b[1;1H{}\x1b[K", header_line);
                 let _ = stdout.flush();
             }
-            if baked.is_empty() { break; }
+            if baked.is_empty() {
+                break;
+            }
             let (payload, delay) = &baked[idx % baked.len()];
             let cx = tw.saturating_sub(uc) / 2 + 1;
             let cy = 2 + th.saturating_sub(ur + 2) / 2;
@@ -1186,13 +1574,18 @@ pub fn play_animated_sprite(data: &Value, infinite: bool, shiny: bool) {
             let frame_start = Instant::now();
             let frame_dur = Duration::from_millis(*delay);
             while frame_start.elapsed() < frame_dur {
-                if !infinite && start.elapsed() >= limit { break 'gfx_anim; }
+                if !infinite && start.elapsed() >= limit {
+                    break 'gfx_anim;
+                }
                 if event::poll(Duration::from_millis(16)).unwrap_or(false) {
                     if let Ok(Event::Key(k)) = event::read() {
                         if k.kind == KeyEventKind::Press
-                            && ((k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')))
+                            && ((k.modifiers.contains(KeyModifiers::CONTROL)
+                                && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')))
                                 || matches!(k.code, KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc))
-                        { break 'gfx_anim; }
+                        {
+                            break 'gfx_anim;
+                        }
                     }
                 }
             }
@@ -1203,26 +1596,24 @@ pub fn play_animated_sprite(data: &Value, infinite: bool, shiny: bool) {
 
     let (crop_w, crop_h) = cropped_frames[0].0.dimensions();
     let build_for_size = |tw: usize, th: usize| -> (Vec<(Vec<String>, u64)>, String, usize, String) {
-        let max_px_w = tw.saturating_sub(4).clamp(16, 160) as u32 * 2;
-        let max_px_h = th.saturating_sub(4).clamp(8, 76) as u32 * 2;
-        let (target_w, target_h) = if crop_w <= max_px_w && crop_h <= max_px_h {
-            let k = (max_px_w / crop_w.max(1)).min(max_px_h / crop_h.max(1)).clamp(1, 2);
-            ((((crop_w * k) + 1) / 2) * 2, (((crop_h * k) + 1) / 2) * 2)
-        } else {
-            let scale = (max_px_w as f32 / crop_w.max(1) as f32).min(max_px_h as f32 / crop_h.max(1) as f32);
-            let w = ((((crop_w as f32 * scale).round() as u32 + 1) / 2) * 2).clamp(4, max_px_w);
-            let h = ((((crop_h as f32 * scale).round() as u32 + 1) / 2) * 2).clamp(4, max_px_h);
-            (w, h)
-        };
-        let rendered: Vec<(Vec<String>, u64)> = cropped_frames.iter().map(|(img, d)| {
-            let (_, lines) = render_image_quadrant(&resize_pixel_crisp(img, target_w, target_h), false);
-            (lines, *d)
-        }).collect();
+        let max_cols = tw.saturating_sub(4).clamp(16, 120);
+        let max_rows = th.saturating_sub(4).clamp(8, 48);
+        let (px_w, px_h) = fit_quadrant_box(crop_w, crop_h, max_cols, max_rows, height_m);
+        let rendered: Vec<(Vec<String>, u64)> = cropped_frames
+            .iter()
+            .map(|(img, d)| {
+                let (_, lines) = render_image_quadrant(&resize_pixel_crisp(img, px_w, px_h), false);
+                (lines, *d)
+            })
+            .collect();
         let sprite_rows = rendered.first().map(|(l, _)| l.len()).unwrap_or(0);
-        let sprite_cols = (target_w / 2) as usize;
+        let sprite_cols = (px_w / 2) as usize;
         let left_pad = " ".repeat(tw.saturating_sub(sprite_cols) / 2);
-        let top_pad = th.saturating_sub(sprite_rows + 4) / 2;
-        let header_line = center_str(&header_txt, tw).truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold().to_string();
+        let top_pad = th.saturating_sub(sprite_rows + 3) / 2;
+        let header_line = center_str(&header_txt, tw)
+            .truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
+            .bold()
+            .to_string();
         (rendered, left_pad, top_pad, header_line)
     };
 
@@ -1235,10 +1626,13 @@ pub fn play_animated_sprite(data: &Value, infinite: bool, shiny: bool) {
     let mut idx = 0usize;
 
     'anim: loop {
-        if !infinite && start.elapsed() >= limit { break; }
+        if !infinite && start.elapsed() >= limit {
+            break;
+        }
         let (cur_tw, cur_th) = current_term_dims();
         if cur_tw != tw || cur_th != th {
-            tw = cur_tw; th = cur_th;
+            tw = cur_tw;
+            th = cur_th;
             (rendered, left_pad, top_pad, header_line) = build_for_size(tw, th);
         }
         let (lines, delay) = &rendered[idx % rendered.len()];
@@ -1246,8 +1640,14 @@ pub fn play_animated_sprite(data: &Value, infinite: bool, shiny: bool) {
         buf.push_str("\x1b[?2026h\x1b[H");
         buf.push_str(&header_line);
         buf.push_str("\x1b[K\r\n");
-        for _ in 0..top_pad { buf.push_str("\x1b[K\r\n"); }
-        for line in lines { buf.push_str(&left_pad); buf.push_str(line); buf.push_str("\x1b[K\r\n"); }
+        for _ in 0..top_pad {
+            buf.push_str("\x1b[K\r\n");
+        }
+        for line in lines {
+            buf.push_str(&left_pad);
+            buf.push_str(line);
+            buf.push_str("\x1b[K\r\n");
+        }
         buf.push_str("\x1b[J\x1b[?2026l");
         let _ = stdout.write_all(buf.as_bytes());
         let _ = stdout.flush();
@@ -1255,13 +1655,18 @@ pub fn play_animated_sprite(data: &Value, infinite: bool, shiny: bool) {
         let frame_start = Instant::now();
         let frame_dur = Duration::from_millis(*delay);
         while frame_start.elapsed() < frame_dur {
-            if !infinite && start.elapsed() >= limit { break 'anim; }
+            if !infinite && start.elapsed() >= limit {
+                break 'anim;
+            }
             if event::poll(Duration::from_millis(16)).unwrap_or(false) {
                 if let Ok(Event::Key(k)) = event::read() {
                     if k.kind == KeyEventKind::Press
-                        && ((k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')))
+                        && ((k.modifiers.contains(KeyModifiers::CONTROL)
+                            && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')))
                             || matches!(k.code, KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc))
-                    { break 'anim; }
+                    {
+                        break 'anim;
+                    }
                 }
             }
         }
@@ -1277,14 +1682,23 @@ fn emit_gfx_image(comp: &RgbaImage, is_kitty: bool, is_sixel: bool, tw: usize) {
 
     if is_kitty {
         let mut png_buf = Vec::new();
-        if DynamicImage::ImageRgba8(comp.clone()).write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png).is_ok() {
+        if DynamicImage::ImageRgba8(comp.clone())
+            .write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png)
+            .is_ok()
+        {
             let b64 = STANDARD.encode(&png_buf);
             let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
             for (i, ch) in chunks.iter().enumerate() {
                 let more = usize::from(i + 1 < chunks.len());
                 let s = std::str::from_utf8(ch).unwrap_or("");
-                if i == 0 { print!("{}\x1b_Ga=T,f=100,c={},r={},m={};{}\x1b\\", left_pad, row_cols, row_rows, more, s); }
-                else { print!("\x1b_Gm={};{}\x1b\\", more, s); }
+                if i == 0 {
+                    print!(
+                        "{}\x1b_Ga=T,f=100,c={},r={},m={};{}\x1b\\",
+                        left_pad, row_cols, row_rows, more, s
+                    );
+                } else {
+                    print!("\x1b_Gm={};{}\x1b\\", more, s);
+                }
             }
             println!("\n");
         }
@@ -1297,12 +1711,31 @@ fn emit_gfx_image(comp: &RgbaImage, is_kitty: bool, is_sixel: bool, tw: usize) {
     }
 }
 
-fn render_gfx_gallery(data: &Value, shiny_only: bool, gold_theme: bool, target_cols: usize, pixel_art: bool) -> bool {
+fn render_gfx_gallery(
+    data: &Value,
+    shiny_only: bool,
+    gold_theme: bool,
+    target_cols: usize,
+    pixel_art: bool,
+) -> bool {
     let Some((is_kitty, is_sixel)) = detect_terminal_gfx() else { return false; };
 
-    let types: Vec<String> = data["types"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
-    let theme = if shiny_only || gold_theme { Theme { primary: (255, 215, 70), secondary: (255, 120, 220) } } else { theme_for_types(&types) };
-    let base_slug = data["raw_slug"].as_str().filter(|s| !s.is_empty()).or_else(|| data["name"].as_str()).unwrap_or("");
+    let types: Vec<String> = data["types"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    let theme = if shiny_only || gold_theme {
+        Theme { primary: (255, 215, 70), secondary: (255, 120, 220) }
+    } else {
+        theme_for_types(&types)
+    };
+    let base_slug = data["raw_slug"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| data["name"].as_str())
+        .unwrap_or("");
 
     let mut jobs: Vec<(String, Vec<String>)> = Vec::new();
     let norm_sp = data["normal_sprite"].as_str().unwrap_or("");
@@ -1322,10 +1755,16 @@ fn render_gfx_gallery(data: &Value, shiny_only: bool, gold_theme: bool, target_c
     };
 
     if shiny_only {
-        if !base_shiny_urls.is_empty() { jobs.push(("SHINY".into(), base_shiny_urls)); }
+        if !base_shiny_urls.is_empty() {
+            jobs.push(("SHINY".into(), base_shiny_urls));
+        }
     } else {
-        if !base_norm_urls.is_empty() { jobs.push(("NORMAL".into(), base_norm_urls)); }
-        if !base_shiny_urls.is_empty() { jobs.push(("SHINY".into(), base_shiny_urls)); }
+        if !base_norm_urls.is_empty() {
+            jobs.push(("NORMAL".into(), base_norm_urls));
+        }
+        if !base_shiny_urls.is_empty() {
+            jobs.push(("SHINY".into(), base_shiny_urls));
+        }
     }
 
     if let Some(gal) = data["forms_gallery"].as_array() {
@@ -1340,8 +1779,12 @@ fn render_gfx_gallery(data: &Value, shiny_only: bool, gold_theme: bool, target_c
             let urls = if shiny_only {
                 if pixel_art {
                     let mut u = pixel_sprite_candidates(fslug, fps, fhds, true);
-                    if !fp.is_empty() { u.push(fp.to_string()); }
-                    if !fhd.is_empty() { u.push(fhd.to_string()); }
+                    if !fp.is_empty() {
+                        u.push(fp.to_string());
+                    }
+                    if !fhd.is_empty() {
+                        u.push(fhd.to_string());
+                    }
                     u
                 } else {
                     vec![fhds.to_string(), fhd.to_string(), fps.to_string(), fp.to_string()]
@@ -1358,29 +1801,42 @@ fn render_gfx_gallery(data: &Value, shiny_only: bool, gold_theme: bool, target_c
             }
         }
     }
-    if jobs.is_empty() { return false; }
+    if jobs.is_empty() {
+        return false;
+    }
 
     let mut loaded: Vec<(String, DynamicImage)> = Vec::new();
     for chunk in jobs.chunks(8) {
         let batch: Vec<(String, DynamicImage)> = thread::scope(|s| {
-            let hs: Vec<_> = chunk.iter().map(|(l, us)| {
-                let (l, us) = (l.clone(), us.clone());
-                s.spawn(move || fetch_first_image(&us).map(|img| (l, img)))
-            }).collect();
+            let hs: Vec<_> = chunk
+                .iter()
+                .map(|(l, us)| {
+                    let (l, us) = (l.clone(), us.clone());
+                    s.spawn(move || fetch_first_image(&us).map(|img| (l, img)))
+                })
+                .collect();
             hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
         });
         loaded.extend(batch);
     }
-    if loaded.is_empty() { return false; }
+    if loaded.is_empty() {
+        return false;
+    }
 
     let (tw, th) = current_term_dims();
     let usable_cols = target_cols.min(tw.saturating_sub(2)).max(40);
     let target_px_w = (usable_cols as u32) * 10;
-    let per_row = if loaded.len() <= 2 { loaded.len() }
-        else if usable_cols >= 120 { 4 }
-        else if usable_cols >= 84 { 3 }
-        else if usable_cols >= 56 { 2 }
-        else { 1 };
+    let per_row = if loaded.len() <= 2 {
+        loaded.len()
+    } else if usable_cols >= 120 {
+        4
+    } else if usable_cols >= 84 {
+        3
+    } else if usable_cols >= 56 {
+        2
+    } else {
+        1
+    };
 
     let gap: u32 = if usable_cols >= 120 { 36 } else { 24 };
     let max_h: u32 = (((th as u32) * 20 * 48) / 100).clamp(240, 440);
@@ -1444,14 +1900,27 @@ pub fn render_hd_artwork(data: &Value, shiny_only: bool, target_cols: usize) -> 
     render_gfx_gallery(data, shiny_only, false, target_cols, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_vs_gfx(
-    d1: &Value, l1: &str, c1: Rgb, h1: f32,
-    d2: &Value, l2: &str, c2: Rgb, h2: f32,
-    shiny: bool, target_cols: usize, pixel_art: bool,
+    d1: &Value,
+    l1: &str,
+    c1: Rgb,
+    h1: f32,
+    d2: &Value,
+    l2: &str,
+    c2: Rgb,
+    h2: f32,
+    shiny: bool,
+    target_cols: usize,
+    pixel_art: bool,
 ) -> bool {
     let Some((is_kitty, is_sixel)) = detect_terminal_gfx() else { return false; };
     let build_urls = |d: &Value| -> Vec<String> {
-        let slug = d["raw_slug"].as_str().filter(|s| !s.is_empty()).or_else(|| d["name"].as_str()).unwrap_or("");
+        let slug = d["raw_slug"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| d["name"].as_str())
+            .unwrap_or("");
         let n_sp = d["normal_sprite"].as_str().unwrap_or("");
         let s_sp = d["shiny_sprite"].as_str().unwrap_or("");
         let n_hd = d["hd_artwork"].as_str().unwrap_or("");
@@ -1459,8 +1928,12 @@ fn render_vs_gfx(
         if pixel_art {
             if shiny {
                 let mut u = pixel_sprite_candidates(slug, s_sp, s_hd, true);
-                if !n_sp.is_empty() { u.push(n_sp.to_string()); }
-                if !n_hd.is_empty() { u.push(n_hd.to_string()); }
+                if !n_sp.is_empty() {
+                    u.push(n_sp.to_string());
+                }
+                if !n_hd.is_empty() {
+                    u.push(n_hd.to_string());
+                }
                 u
             } else {
                 pixel_sprite_candidates(slug, n_sp, n_hd, false)
@@ -1489,12 +1962,20 @@ fn render_vs_gfx(
     let (mw1, mh1) = fit_visual_box(img1.width(), img1.height(), slot_w, unit, h1);
     let (mw2, mh2) = fit_visual_box(img2.width(), img2.height(), slot_w, unit, h2);
 
-    let r1 = if pixel_art { scale_pixel_art_for_gfx(&img1, mw1, mh1) }
-        else if img1.width() <= 128 && img1.height() <= 128 { scale_pixel_art_for_gfx(&img1, mw1, mh1) }
-        else { img1.resize(mw1, mh1, FilterType::Lanczos3).to_rgba8() };
-    let r2 = if pixel_art { scale_pixel_art_for_gfx(&img2, mw2, mh2) }
-        else if img2.width() <= 128 && img2.height() <= 128 { scale_pixel_art_for_gfx(&img2, mw2, mh2) }
-        else { img2.resize(mw2, mh2, FilterType::Lanczos3).to_rgba8() };
+    let r1 = if pixel_art {
+        scale_pixel_art_for_gfx(&img1, mw1, mh1)
+    } else if img1.width() <= 128 && img1.height() <= 128 {
+        scale_pixel_art_for_gfx(&img1, mw1, mh1)
+    } else {
+        img1.resize(mw1, mh1, FilterType::Lanczos3).to_rgba8()
+    };
+    let r2 = if pixel_art {
+        scale_pixel_art_for_gfx(&img2, mw2, mh2)
+    } else if img2.width() <= 128 && img2.height() <= 128 {
+        scale_pixel_art_for_gfx(&img2, mw2, mh2)
+    } else {
+        img2.resize(mw2, mh2, FilterType::Lanczos3).to_rgba8()
+    };
 
     let lbl_scale: u32 = if slot_w >= 320 { 3 } else { 2 };
     let header_h: u32 = if lbl_scale == 3 { 42 } else { 30 };
@@ -1513,9 +1994,17 @@ fn render_vs_gfx(
     draw_centered(&mut comp, l2, slot_w + vs_gap, slot_w, 8, lbl_scale, c2);
 
     let (ox1, oy1) = ((slot_w - r1.width()) / 2, header_h + art_h - r1.height());
-    for (px, py, p) in r1.enumerate_pixels() { if p[3] > 25 { comp.put_pixel(ox1 + px, oy1 + py, *p); } }
+    for (px, py, p) in r1.enumerate_pixels() {
+        if p[3] > 25 {
+            comp.put_pixel(ox1 + px, oy1 + py, *p);
+        }
+    }
     let (ox2, oy2) = (slot_w + vs_gap + (slot_w - r2.width()) / 2, header_h + art_h - r2.height());
-    for (px, py, p) in r2.enumerate_pixels() { if p[3] > 25 { comp.put_pixel(ox2 + px, oy2 + py, *p); } }
+    for (px, py, p) in r2.enumerate_pixels() {
+        if p[3] > 25 {
+            comp.put_pixel(ox2 + px, oy2 + py, *p);
+        }
+    }
 
     let vs_sc: u32 = if vs_gap >= 190 { 9 } else { 6 };
     let vs_w_px = 12 * vs_sc;
@@ -1528,20 +2017,34 @@ fn render_vs_gfx(
     true
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn render_vs_pixel_artwork(
-    d1: &Value, l1: &str, c1: Rgb, h1: f32,
-    d2: &Value, l2: &str, c2: Rgb, h2: f32,
-    shiny: bool, target_cols: usize,
+    d1: &Value,
+    l1: &str,
+    c1: Rgb,
+    h1: f32,
+    d2: &Value,
+    l2: &str,
+    c2: Rgb,
+    h2: f32,
+    shiny: bool,
+    target_cols: usize,
 ) -> bool {
     render_vs_gfx(d1, l1, c1, h1, d2, l2, c2, h2, shiny, target_cols, true)
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn render_vs_hd_artwork(
-    d1: &Value, l1: &str, c1: Rgb, h1: f32,
-    d2: &Value, l2: &str, c2: Rgb, h2: f32,
-    shiny: bool, target_cols: usize,
+    d1: &Value,
+    l1: &str,
+    c1: Rgb,
+    h1: f32,
+    d2: &Value,
+    l2: &str,
+    c2: Rgb,
+    h2: f32,
+    shiny: bool,
+    target_cols: usize,
 ) -> bool {
     render_vs_gfx(d1, l1, c1, h1, d2, l2, c2, h2, shiny, target_cols, false)
 }
@@ -1576,10 +2079,14 @@ fn draw_text(img: &mut RgbaImage, text: &str, x: u32, y: u32, scale: u32, col: R
         for (ry, &bits) in glyph_5x7(ch).iter().enumerate() {
             for rx in 0..5u32 {
                 if (bits >> (4 - rx)) & 1 == 1 {
-                    for sy in 0..scale { for sx in 0..scale {
-                        let (px, py) = (cx + rx * scale + sx, y + (ry as u32) * scale + sy);
-                        if px < img.width() && py < img.height() { img.put_pixel(px, py, rgba); }
-                    }}
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let (px, py) = (cx + rx * scale + sx, y + (ry as u32) * scale + sy);
+                            if px < img.width() && py < img.height() {
+                                img.put_pixel(px, py, rgba);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1589,27 +2096,47 @@ fn draw_text(img: &mut RgbaImage, text: &str, x: u32, y: u32, scale: u32, col: R
 
 fn fill_rect(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, col: Rgb) {
     let rgba = Rgba([col.0, col.1, col.2, 255]);
-    for py in y..(y + h).min(img.height()) { for px in x..(x + w).min(img.width()) { img.put_pixel(px, py, rgba); } }
+    for py in y..(y + h).min(img.height()) {
+        for px in x..(x + w).min(img.width()) {
+            img.put_pixel(px, py, rgba);
+        }
+    }
 }
 
 fn resolve_export_path(default_filename: &str, preset: Option<&str>) -> PathBuf {
-    let raw_input = if let Some(p) = preset { p.trim().to_string() } else {
+    let raw_input = if let Some(p) = preset {
+        p.trim().to_string()
+    } else {
         print!("  Save card to (folder or .png path, Enter for current dir): ");
         let _ = io::stdout().flush();
         let mut buf = String::new();
         let _ = io::stdin().read_line(&mut buf);
         buf.trim().trim_matches('"').trim_matches('\'').to_string()
     };
-    if raw_input.is_empty() { return env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(default_filename); }
-    let expanded = if raw_input == "~" { dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")) }
-        else if let Some(rest) = raw_input.strip_prefix("~/").or_else(|| raw_input.strip_prefix("~\\")) { dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(rest) }
-        else { PathBuf::from(&raw_input) };
-    let looks_png = expanded.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false);
+    if raw_input.is_empty() {
+        return env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(default_filename);
+    }
+    let expanded = if raw_input == "~" {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+    } else if let Some(rest) = raw_input.strip_prefix("~/").or_else(|| raw_input.strip_prefix("~\\")) {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(rest)
+    } else {
+        PathBuf::from(&raw_input)
+    };
+    let looks_png = expanded
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
     if expanded.is_dir() || raw_input.ends_with('/') || raw_input.ends_with('\\') || !looks_png {
         let _ = fs::create_dir_all(&expanded);
         expanded.join(default_filename)
     } else {
-        if let Some(parent) = expanded.parent() { if !parent.as_os_str().is_empty() { let _ = fs::create_dir_all(parent); } }
+        if let Some(parent) = expanded.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
         expanded
     }
 }
@@ -1617,7 +2144,12 @@ fn resolve_export_path(default_filename: &str, preset: Option<&str>) -> PathBuf 
 pub fn export_pokemon_card(data: &Value, preset_dest: Option<&str>) {
     let name = data["name"].as_str().unwrap_or("POKEMON");
     let id = data["id"].as_i64().unwrap_or(0);
-    let types: Vec<String> = data["types"].as_array().unwrap_or(&vec![]).iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    let types: Vec<String> = data["types"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
     let theme = theme_for_types(&types);
     let (w, h) = (960u32, 540u32);
     let mut canvas = RgbaImage::from_pixel(w, h, Rgba([16, 18, 26, 255]));
@@ -1628,20 +2160,31 @@ pub fn export_pokemon_card(data: &Value, preset_dest: Option<&str>) {
     fill_rect(&mut canvas, 20, 20, w - 40, 64, (24, 28, 40));
     draw_text(&mut canvas, &format!("#{:04} {} - {}", id, name, types.join(" / ")), 38, 38, 4, theme.primary);
 
-    let art_url = data["hd_artwork"].as_str().filter(|s| !s.is_empty()).or_else(|| data["normal_sprite"].as_str()).unwrap_or("");
+    let art_url = data["hd_artwork"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| data["normal_sprite"].as_str())
+        .unwrap_or("");
     if let Some(bytes) = fetch_cached_bytes(art_url) {
         if let Ok(art) = image::load_from_memory(&bytes) {
             let resized = art.resize(340, 340, FilterType::Lanczos3).to_rgba8();
             let (ox, oy) = (40 + (340 - resized.width()) / 2, 115 + (340 - resized.height()) / 2);
             for (px, py, p) in resized.enumerate_pixels() {
-                if p[3] > 25 && ox + px < w && oy + py < h { canvas.put_pixel(ox + px, oy + py, *p); }
+                if p[3] > 25 && ox + px < w && oy + py < h {
+                    canvas.put_pixel(ox + px, oy + py, *p);
+                }
             }
         }
     }
 
     let rx = 415u32;
     let evo_clean: String = data["evolution"].as_str().unwrap_or("").chars().take(36).collect();
-    let hw = format!("HT: {}M  WT: {}KG  GEN: {}", data["height"].as_f64().unwrap_or(0.0), data["weight"].as_f64().unwrap_or(0.0), data["generation"].as_str().unwrap_or(""));
+    let hw = format!(
+        "HT: {}M  WT: {}KG  GEN: {}",
+        data["height"].as_f64().unwrap_or(0.0),
+        data["weight"].as_f64().unwrap_or(0.0),
+        data["generation"].as_str().unwrap_or("")
+    );
     draw_text(&mut canvas, &hw, rx, 115, 2, (210, 215, 230));
     draw_text(&mut canvas, &format!("EVO: {}", evo_clean), rx, 145, 2, theme.secondary);
 
@@ -1653,7 +2196,10 @@ pub fn export_pokemon_card(data: &Value, preset_dest: Option<&str>) {
             draw_text(&mut canvas, &format!("{:<8} {:>3}", sname, val), rx, sy, 2, (235, 235, 240));
             let bar_fill = (((val as f32 / 255.0) * 330.0).round() as u32).min(330);
             fill_rect(&mut canvas, rx + 165, sy, 330, 14, (36, 40, 54));
-            let col = if val >= 115 { (80, 240, 255) } else if val >= 90 { (90, 235, 115) } else if val >= 65 { (255, 210, 75) } else { (255, 95, 95) };
+            let col = if val >= 115 { (80, 240, 255) }
+                else if val >= 90 { (90, 235, 115) }
+                else if val >= 65 { (255, 210, 75) }
+                else { (255, 95, 95) };
             fill_rect(&mut canvas, rx + 165, sy, bar_fill, 14, col);
             sy += 34;
         }
@@ -1664,7 +2210,12 @@ pub fn export_pokemon_card(data: &Value, preset_dest: Option<&str>) {
     match canvas.save(&out_path) {
         Ok(_) => {
             let full = fs::canonicalize(&out_path).unwrap_or(out_path);
-            println!("  {}\n", format!("Saved card to: {}", full.to_string_lossy().replace("\\\\?\\", "")).green().bold());
+            println!(
+                "  {}\n",
+                format!("Saved card to: {}", full.to_string_lossy().replace("\\\\?\\", ""))
+                    .green()
+                    .bold()
+            );
         }
         Err(e) => eprintln!("  Failed to save PNG: {}", e),
     }
