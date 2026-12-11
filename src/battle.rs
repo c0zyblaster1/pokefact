@@ -8,11 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use colored::*;
-use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
-};
-use crossterm::execute;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -23,17 +19,18 @@ use crate::audio::{
     SfxKind,
 };
 use crate::graphics::{
-    detect_terminal_gfx, encode_sixel_opaque, fetch_animated_form_frames, fit_visual_box,
-    render_image_quadrant, resize_pixel_crisp, scale_pixel_art_for_gfx, tint_image, SpriteTint,
+    detect_terminal_gfx, encode_sixel_opaque, fetch_animated_form_frames, fit_quadrant_box,
+    fit_visual_box, render_image_quadrant, resize_pixel_crisp, scale_pixel_art_for_gfx,
+    tint_image, SpriteTint,
 };
 use crate::modes::{
-    catch_pokemon_detailed, load_box_names, load_saved_team, record_box_mon_battle,
-    record_champion_badge, CustomMonSpec,
+    canonical_species_key, catch_pokemon_detailed, load_box_names, load_saved_team,
+    record_box_mon_battle, record_champion_badge, CustomMonSpec,
 };
 use crate::{
     center_str, defensive_multipliers, fetch_pokemon, get_stat, gmax_signature_move, hp_bar,
-    pad_right, rand_seed, signature_move_for_type, spawn_play_cry, term_dims, type_rgb, wrap_text,
-    Rgb,
+    normalize_form_query, pad_right, rand_seed, signature_move_for_type, spawn_play_cry,
+    term_dims, type_rgb, wrap_text, Rgb,
 };
 
 #[derive(Clone)]
@@ -95,7 +92,11 @@ fn cap_word(s: &str) -> String {
 }
 
 fn title_slug(slug: &str) -> String {
-    slug.split(['-', '_']).filter(|w| !w.is_empty()).map(cap_word).collect::<Vec<_>>().join(" ")
+    slug.split(['-', '_'])
+        .filter(|w| !w.is_empty())
+        .map(cap_word)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn home_file(name: &str) -> PathBuf {
@@ -114,21 +115,28 @@ fn load_moves_cache() -> HashMap<String, Value> {
 
 fn save_moves_cache(map: &HashMap<String, Value>) {
     let obj: serde_json::Map<String, Value> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let _ = fs::write(home_file(".pokefact_moves_cache.json"), serde_json::to_string(&Value::Object(obj)).unwrap_or_default());
+    let _ = fs::write(
+        home_file(".pokefact_moves_cache.json"),
+        serde_json::to_string(&Value::Object(obj)).unwrap_or_default(),
+    );
 }
 
 fn move_from_json(v: &Value) -> BattleMove {
     let dc = v["dc"].as_str().unwrap_or("physical");
     let pp = v["pp"].as_i64().unwrap_or(15).clamp(1, 40) as i32;
-    let stat_changes = v["sc"].as_array().unwrap_or(&vec![]).iter().filter_map(|it| {
-        Some((it[0].as_str()?.to_string(), it[1].as_i64()? as i32))
-    }).collect();
+    let stat_changes = v["sc"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .filter_map(|it| Some((it[0].as_str()?.to_string(), it[1].as_i64()? as i32)))
+        .collect();
     BattleMove {
         name: v["name"].as_str().unwrap_or("Tackle").to_string(),
         mtype: v["type"].as_str().unwrap_or("Normal").to_string(),
         power: v["power"].as_i64().unwrap_or(0) as i32,
         accuracy: v["acc"].as_i64().unwrap_or(100) as i32,
-        pp, max_pp: pp,
+        pp,
+        max_pp: pp,
         is_physical: dc == "physical",
         is_status: dc == "status",
         priority: v["prio"].as_i64().unwrap_or(0) as i32,
@@ -154,12 +162,18 @@ fn fetch_move_raw(slug: &str) -> Option<Value> {
                 let prio = j["priority"].as_i64().unwrap_or(0);
                 let drain = j["meta"]["drain"].as_i64().unwrap_or(0);
                 let heal = j["meta"]["healing"].as_i64().unwrap_or(0);
-                let ail = j["meta"]["ailment"]["name"].as_str().filter(|&a| a != "none").unwrap_or("");
+                let ail = j["meta"]["ailment"]["name"]
+                    .as_str()
+                    .filter(|&a| a != "none")
+                    .unwrap_or("");
                 let target = j["target"]["name"].as_str().unwrap_or("selected-pokemon");
                 let self_t = matches!(target, "user" | "users-field" | "user-and-allies");
-                let sc: Vec<Value> = j["stat_changes"].as_array().unwrap_or(&vec![]).iter().filter_map(|it| {
-                    Some(json!([it["stat"]["name"].as_str()?, it["change"].as_i64()?]))
-                }).collect();
+                let sc: Vec<Value> = j["stat_changes"]
+                    .as_array()
+                    .unwrap_or(&vec![])
+                    .iter()
+                    .filter_map(|it| Some(json!([it["stat"]["name"].as_str()?, it["change"].as_i64()?])))
+                    .collect();
                 return Some(json!({
                     "name": name, "type": mtype, "dc": dc, "power": power, "acc": acc, "pp": pp,
                     "prio": prio, "drain": drain, "heal": heal, "ail": ail, "self_t": self_t, "sc": sc
@@ -172,49 +186,78 @@ fn fetch_move_raw(slug: &str) -> Option<Value> {
 
 fn fetch_moves_batch(slugs: &[String]) -> HashMap<String, BattleMove> {
     let mut cache = load_moves_cache();
-    let missing: Vec<String> = slugs.iter().filter(|s| !s.is_empty() && !cache.contains_key(*s)).cloned().collect();
+    let missing: Vec<String> = slugs
+        .iter()
+        .filter(|s| !s.is_empty() && !cache.contains_key(*s))
+        .cloned()
+        .collect();
     if !missing.is_empty() {
         let fetched: Vec<(String, Value)> = thread::scope(|s| {
-            let hs: Vec<_> = missing.iter().map(|sl| {
-                let sl = sl.clone();
-                s.spawn(move || fetch_move_raw(&sl).map(|v| (sl, v)))
-            }).collect();
+            let hs: Vec<_> = missing
+                .iter()
+                .map(|sl| {
+                    let sl = sl.clone();
+                    s.spawn(move || fetch_move_raw(&sl).map(|v| (sl, v)))
+                })
+                .collect();
             hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
         });
         if !fetched.is_empty() {
-            for (k, v) in fetched { cache.insert(k, v); }
+            for (k, v) in fetched {
+                cache.insert(k, v);
+            }
             save_moves_cache(&cache);
         }
     }
     let mut out = HashMap::new();
     for sl in slugs {
-        if let Some(v) = cache.get(sl) { out.insert(sl.clone(), move_from_json(v)); }
+        if let Some(v) = cache.get(sl) {
+            out.insert(sl.clone(), move_from_json(v));
+        }
     }
     out
 }
 
 pub fn fetch_move_detail(raw_slug: &str) -> Option<BattleMove> {
     let slug = raw_slug.trim().to_lowercase().replace([' ', '_'], "-");
-    if slug.is_empty() { return None; }
+    if slug.is_empty() {
+        return None;
+    }
     fetch_moves_batch(&[slug.clone()]).remove(&slug)
 }
 
-pub fn build_optimal_movepool(data: &Value, types: &[String], atk: i32, spa: i32, allow_gmax: bool) -> Vec<BattleMove> {
+pub fn build_optimal_movepool(
+    data: &Value,
+    types: &[String],
+    atk: i32,
+    spa: i32,
+    allow_gmax: bool,
+) -> Vec<BattleMove> {
     let prefer_phys = atk >= spa;
     let mixed = (atk - spa).abs() <= 24;
     let raw_slug = data["raw_slug"].as_str().unwrap_or("");
-    let learnset: Vec<String> = data["all_learnset"].as_array()
+    let learnset: Vec<String> = data["all_learnset"]
+        .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_lowercase())).collect())
         .unwrap_or_default();
     let learn_set: HashSet<String> = learnset.iter().cloned().collect();
 
-    let mut cand_slugs: Vec<String> = STAPLE_SLUGS.iter().filter(|&&s| learn_set.contains(s)).map(|&s| s.to_string()).collect();
+    let mut cand_slugs: Vec<String> = STAPLE_SLUGS
+        .iter()
+        .filter(|&&s| learn_set.contains(s))
+        .map(|&s| s.to_string())
+        .collect();
     if cand_slugs.len() < 8 {
         if let Some(lvls) = data["level_moves"].as_array() {
             for m in lvls.iter().rev() {
                 if let Some(nm) = m[1].as_str() {
                     let sl = nm.to_lowercase().replace(' ', "-");
-                    if !cand_slugs.contains(&sl) { cand_slugs.push(sl); if cand_slugs.len() >= 14 { break; } }
+                    if !cand_slugs.contains(&sl) {
+                        cand_slugs.push(sl);
+                        if cand_slugs.len() >= 14 {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -231,9 +274,20 @@ pub fn build_optimal_movepool(data: &Value, types: &[String], atk: i32, spa: i32
             if let Some((gn, gt, gp)) = gmax_signature_move(raw_slug, pt) {
                 used.insert(gn.to_string());
                 chosen.push(BattleMove {
-                    name: gn.to_string(), mtype: gt.to_string(), power: gp, accuracy: 100,
-                    pp: 5, max_pp: 5, is_physical: prefer_phys, is_status: false, priority: 0,
-                    drain: 0, healing: 0, ailment: String::new(), target_self: false, stat_changes: vec![],
+                    name: gn.to_string(),
+                    mtype: gt.to_string(),
+                    power: gp,
+                    accuracy: 100,
+                    pp: 5,
+                    max_pp: 5,
+                    is_physical: prefer_phys,
+                    is_status: false,
+                    priority: 0,
+                    drain: 0,
+                    healing: 0,
+                    ailment: String::new(),
+                    target_self: false,
+                    stat_changes: vec![],
                 });
             }
         }
@@ -250,10 +304,15 @@ pub fn build_optimal_movepool(data: &Value, types: &[String], atk: i32, spa: i32
     };
 
     for t in types {
-        if chosen.len() >= 4 { break; }
-        if let Some(idx) = pool.iter().enumerate()
+        if chosen.len() >= 4 {
+            break;
+        }
+        if let Some(idx) = pool
+            .iter()
+            .enumerate()
             .filter(|(_, m)| !m.is_status && m.power > 0 && m.mtype.eq_ignore_ascii_case(t) && !used.contains(&m.name))
-            .max_by_key(|(_, m)| score_atk(m, true)).map(|(i, _)| i)
+            .max_by_key(|(_, m)| score_atk(m, true))
+            .map(|(i, _)| i)
         {
             let m = pool.remove(idx);
             used.insert(m.name.clone());
@@ -264,13 +323,16 @@ pub fn build_optimal_movepool(data: &Value, types: &[String], atk: i32, spa: i32
     let has_status = pool.iter().any(|m| m.is_status && !used.contains(&m.name));
     let target_atks = if has_status { 3 } else { 4 };
     while chosen.len() < target_atks {
-        let best_i = pool.iter().enumerate()
+        let best_i = pool
+            .iter()
+            .enumerate()
             .filter(|(_, m)| !m.is_status && m.power > 0 && !used.contains(&m.name))
             .max_by_key(|(_, m)| {
                 let stab = types.iter().any(|t| t.eq_ignore_ascii_case(&m.mtype));
                 let dup = chosen.iter().any(|c| !c.is_status && c.mtype.eq_ignore_ascii_case(&m.mtype));
                 score_atk(m, stab) + if dup { -35 } else { 15 }
-            }).map(|(i, _)| i);
+            })
+            .map(|(i, _)| i);
         let Some(bi) = best_i else { break; };
         let m = pool.remove(bi);
         used.insert(m.name.clone());
@@ -278,7 +340,9 @@ pub fn build_optimal_movepool(data: &Value, types: &[String], atk: i32, spa: i32
     }
 
     if chosen.len() < 4 {
-        if let Some(si) = pool.iter().enumerate()
+        if let Some(si) = pool
+            .iter()
+            .enumerate()
             .filter(|(_, m)| m.is_status && !used.contains(&m.name))
             .max_by_key(|(_, m)| {
                 let nl = m.name.to_lowercase();
@@ -288,7 +352,8 @@ pub fn build_optimal_movepool(data: &Value, types: &[String], atk: i32, spa: i32
                 else if m.ailment == "sleep" { 110 }
                 else if !m.ailment.is_empty() { 95 }
                 else { 50 }
-            }).map(|(i, _)| i)
+            })
+            .map(|(i, _)| i)
         {
             let m = pool.remove(si);
             used.insert(m.name.clone());
@@ -302,11 +367,26 @@ pub fn build_optimal_movepool(data: &Value, types: &[String], atk: i32, spa: i32
         let t = types.get(fi).map(|s| s.as_str()).unwrap_or(fb_types[fi % fb_types.len()]);
         fi += 1;
         let nm = signature_move_for_type(t, prefer_phys);
-        let final_nm = if used.insert(nm.to_string()) { nm.to_string() } else { format!("Strike {}", chosen.len() + 1) };
+        let final_nm = if used.insert(nm.to_string()) {
+            nm.to_string()
+        } else {
+            format!("Strike {}", chosen.len() + 1)
+        };
         chosen.push(BattleMove {
-            name: final_nm, mtype: t.to_string(), power: 85, accuracy: 100, pp: 15, max_pp: 15,
-            is_physical: prefer_phys, is_status: false, priority: 0, drain: 0, healing: 0,
-            ailment: String::new(), target_self: false, stat_changes: vec![],
+            name: final_nm,
+            mtype: t.to_string(),
+            power: 85,
+            accuracy: 100,
+            pp: 15,
+            max_pp: 15,
+            is_physical: prefer_phys,
+            is_status: false,
+            priority: 0,
+            drain: 0,
+            healing: 0,
+            ailment: String::new(),
+            target_self: false,
+            stat_changes: vec![],
         });
     }
     chosen
@@ -422,7 +502,10 @@ impl SideField {
 
     fn clear_hazards(&mut self) -> bool {
         let had = self.stealth_rock || self.spikes > 0 || self.toxic_spikes > 0 || self.sticky_web;
-        self.stealth_rock = false; self.spikes = 0; self.toxic_spikes = 0; self.sticky_web = false;
+        self.stealth_rock = false;
+        self.spikes = 0;
+        self.toxic_spikes = 0;
+        self.sticky_web = false;
         had
     }
 }
@@ -438,7 +521,13 @@ struct FieldState {
 
 impl Default for FieldState {
     fn default() -> Self {
-        Self { weather: Weather::None, terrain: Terrain::None, trick_room: 0, p1: SideField::default(), p2: SideField::default() }
+        Self {
+            weather: Weather::None,
+            terrain: Terrain::None,
+            trick_room: 0,
+            p1: SideField::default(),
+            p2: SideField::default(),
+        }
     }
 }
 
@@ -505,6 +594,7 @@ struct Fighter {
     id: i64,
     name: String,
     raw_slug: String,
+    species_key: String,
     cry_url: String,
     height_m: f32,
     shiny: bool,
@@ -564,6 +654,11 @@ impl Fighter {
         let base_name = data["name"].as_str().unwrap_or("POKEMON").to_string();
         let name = spec.and_then(|s| s.nickname.clone()).filter(|s| !s.is_empty()).unwrap_or(base_name);
         let raw_slug = data["raw_slug"].as_str().unwrap_or(&name).to_string();
+        let species_key = data["species"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_else(|| canonical_species_key(&raw_slug));
         let cry_url = data["cry_url"].as_str().unwrap_or("").to_string();
         let height_m = data["height"].as_f64().unwrap_or(1.0) as f32;
         let is_gmax = data["is_gmax"].as_bool().unwrap_or(false);
@@ -616,7 +711,7 @@ impl Fighter {
         let raw_frames = fetch_animated_form_frames(&data, is_player, is_shiny, 36);
 
         Self {
-            data, id, name, raw_slug, cry_url, height_m, shiny: is_shiny, types, tera_type,
+            data, id, name, raw_slug, species_key, cry_url, height_m, shiny: is_shiny, types, tera_type,
             terastallized: false, ability, nature, ev_tag, item, color,
             hp: max_hp, max_hp, atk, def, spa, spd, spe, stages: [0; 5], status: Status::None,
             flash_fire: false, leech_seeded: false, protected: false, choice_lock: None,
@@ -686,14 +781,14 @@ impl BattleScreenGuard {
             #[cfg(unix)]
             {
                 use std::process::{Command, Stdio};
-                used_stty = Command::new("stty").args(["-icanon", "-echo", "min", "1", "time", "0"])
+                used_stty = Command::new("stty")
+                    .args(["-icanon", "-echo", "min", "1", "time", "0"])
                     .stdin(Stdio::inherit()).stdout(Stdio::null()).stderr(Stdio::null())
                     .status().map(|s| s.success()).unwrap_or(false);
             }
         }
         let mut out = io::stdout();
         let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[2J");
-        let _ = execute!(out, EnableMouseCapture);
         let _ = out.flush();
         Self { used_stty }
     }
@@ -702,7 +797,6 @@ impl BattleScreenGuard {
 impl Drop for BattleScreenGuard {
     fn drop(&mut self) {
         let mut out = io::stdout();
-        let _ = execute!(out, DisableMouseCapture);
         let _ = write!(out, "\x1b_Ga=d,d=A\x1b\\\x1b[?25h\x1b[?1049l");
         let _ = out.flush();
         let _ = disable_raw_mode();
@@ -710,7 +804,10 @@ impl Drop for BattleScreenGuard {
             #[cfg(unix)]
             {
                 use std::process::{Command, Stdio};
-                let _ = Command::new("stty").arg("sane").stdin(Stdio::inherit()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                let _ = Command::new("stty")
+                    .arg("sane")
+                    .stdin(Stdio::inherit()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .status();
             }
         }
     }
@@ -728,7 +825,6 @@ struct ArenaGfx {
     f1_idx: usize, f2_idx: usize,
     next_f1: Instant, next_f2: Instant,
     prev_p1: Pose, prev_p2: Pose,
-    menu_rect: (usize, usize, usize),
     full_clear: bool,
 }
 
@@ -743,7 +839,7 @@ impl ArenaGfx {
             gfx1: vec![], gfx2: vec![], q1: vec![], q2: vec![],
             f1_idx: 0, f2_idx: 0, next_f1: now, next_f2: now,
             prev_p1: Pose::default(), prev_p2: Pose::default(),
-            menu_rect: (18, 3, 60), full_clear: true,
+            full_clear: true,
         }
     }
 
@@ -822,12 +918,8 @@ fn bake_battle_quad(
     frames: &[(DynamicImage, u64)], slot_w: usize, arena_h: usize, height_m: f32, tint: SpriteTint,
 ) -> Vec<(usize, Vec<String>, u64)> {
     if frames.is_empty() { return vec![(6, vec!["[Art]".into()], 160)]; }
-    let max_px_w = (slot_w.saturating_sub(1).max(6) * 2) as u32;
-    let max_px_h = (arena_h.max(4) * 2) as u32;
     let (rw, rh) = frames[0].0.dimensions();
-    let (bw, bh) = fit_visual_box(rw, rh, max_px_w, max_px_h, height_m);
-    let fw = (((bw + 1) / 2) * 2).clamp(4, max_px_w);
-    let fh = (((bh + 1) / 2) * 2).clamp(4, max_px_h);
+    let (fw, fh) = fit_quadrant_box(rw, rh, slot_w.saturating_sub(1).max(6), arena_h.max(4), height_m);
     frames.iter().enumerate().map(|(fi, (im, d))| {
         let src = if tint == SpriteTint::None { im.clone() } else { tint_image(im, tint, (fi / 3) as u8) };
         let (sw, rows) = render_image_quadrant(&resize_pixel_crisp(&src, fw, fh), false);
@@ -1126,7 +1218,7 @@ fn build_menu_rows(
                 let gap = " ".repeat(cw.saturating_sub(half * 2));
                 let r0 = pad_right(&format!("FIGHT — {} | [←/→] Pages | {} | [0/ESC] Back", pg_tag, if p1.terastallized { "TERA ON" } else { "[T] Tera" }), cw).truecolor(red.0, red.1, red.2).bold().to_string();
                 let m = |i: usize| snap.get(i).map(|mv| format_move_cell(i, mv, p1, enemy, field.p2, field, half)).unwrap_or_else(|| " ".repeat(half));
-                let r3 = pad_right("[1-4] Move (Tap/Key) | [←/→] Flip Learnset Page | [0/ESC] Back", cw).truecolor(dim.0, dim.1, dim.2).to_string();
+                let r3 = pad_right("[1-4] Select Move | [←/→] Flip Learnset Page | [0/ESC] Back", cw).truecolor(dim.0, dim.1, dim.2).to_string();
                 [r0, format!("{}{}{}", m(0), gap, m(1)), format!("{}{}{}", m(2), gap, m(3)), r3]
             } else {
                 let m = |i: usize| snap.get(i).map(|mv| format_move_cell(i, mv, p1, enemy, field.p2, field, cw)).unwrap_or_else(|| " ".repeat(cw));
@@ -1171,7 +1263,7 @@ fn build_menu_rows(
                 rows.push(pad_right(&format!("BUILD: {} | {} | Tera: {}", p1.nature, p1.ev_tag, p1.tera_type), cw).truecolor(210, 220, 235).to_string());
                 rows.push(pad_right(&format!("STATS: ATK {} DEF {} SPA {} SPD {} SPE {} | {} moves", p1.atk, p1.def, p1.spa, p1.spd, p1.spe, p1.all_move_slugs.len()), cw).truecolor(cyan.0, cyan.1, cyan.2).to_string());
             }
-            let foot = if force_switch { "POKEMON FAINTED! Tap/Press [1-6] to send out next fighter!" }
+            let foot = if force_switch { "POKEMON FAINTED! Press [1-6] to send out next fighter!" }
                 else if team.len() > 1 { "[1-6] Switch Fighter (Regenerator/Hazards) | [0/ESC] Back" }
                 else { "[0 / ESC] Back to Command Menu" };
             let fc = if force_switch { red } else { dim };
@@ -1445,8 +1537,6 @@ fn draw_battle_frame(
         }
 
         left_lines.push(None);
-        let menu_start_r = 2 + left_lines.len();
-        gfx.menu_rect = (menu_start_r, col0 + 2, cw);
         for ml in menu_rows { left_lines.push(Some(ml.clone())); }
 
         buf.push_str(&format!("\x1b[1;{}H{}", col0, top));
@@ -1593,78 +1683,6 @@ enum PlayerAction {
     Quit,
 }
 
-fn map_tap_to_key(page: MenuPage, row_off: usize, right_half: bool, narrow_fight: bool) -> Option<KeyCode> {
-    match page {
-        MenuPage::Main => match (row_off, right_half) {
-            (0, true) => Some(KeyCode::Char('t')),
-            (1, false) => Some(KeyCode::Char('1')),
-            (1, true) => Some(KeyCode::Char('2')),
-            (2, false) => Some(KeyCode::Char('3')),
-            (2, true) => Some(KeyCode::Char('4')),
-            (3, false) => Some(KeyCode::Char('5')),
-            (3, true) => Some(KeyCode::Char('m')),
-            _ => None,
-        },
-        MenuPage::Fight => if narrow_fight {
-            match row_off { 0 => Some(KeyCode::Char('1')), 1 => Some(KeyCode::Char('2')), 2 => Some(KeyCode::Char('3')), _ => Some(KeyCode::Char('4')) }
-        } else {
-            match (row_off, right_half) {
-                (0, false) => Some(KeyCode::Left),
-                (0, true) => Some(KeyCode::Right),
-                (1, false) => Some(KeyCode::Char('1')),
-                (1, true) => Some(KeyCode::Char('2')),
-                (2, false) => Some(KeyCode::Char('3')),
-                (2, true) => Some(KeyCode::Char('4')),
-                (3, false) => Some(KeyCode::Right),
-                (3, true) => Some(KeyCode::Esc),
-                _ => None,
-            }
-        },
-        MenuPage::BagItems => match (row_off, right_half) {
-            (0, true) => Some(KeyCode::Right),
-            (0, false) => Some(KeyCode::Esc),
-            (1, false) => Some(KeyCode::Char('1')),
-            (1, true) => Some(KeyCode::Char('2')),
-            (2, false) => Some(KeyCode::Char('3')),
-            (2, true) => Some(KeyCode::Char('4')),
-            (3, false) => Some(KeyCode::Char('5')),
-            (3, true) => Some(KeyCode::Right),
-            _ => None,
-        },
-        MenuPage::BagBalls => match (row_off, right_half) {
-            (0, _) => Some(KeyCode::Left),
-            (1, false) => Some(KeyCode::Char('1')),
-            (1, true) => Some(KeyCode::Char('2')),
-            (2, false) => Some(KeyCode::Char('3')),
-            (2, true) => Some(KeyCode::Char('4')),
-            (3, false) => Some(KeyCode::Char('5')),
-            (3, true) => Some(KeyCode::Char('6')),
-            _ => None,
-        },
-        MenuPage::Team => match (row_off, right_half) {
-            (0, false) => Some(KeyCode::Char('1')),
-            (0, true) => Some(KeyCode::Char('2')),
-            (1, false) => Some(KeyCode::Char('3')),
-            (1, true) => Some(KeyCode::Char('4')),
-            (2, false) => Some(KeyCode::Char('5')),
-            (2, true) => Some(KeyCode::Char('6')),
-            (3, _) => Some(KeyCode::Esc),
-            _ => None,
-        },
-        MenuPage::Music => match (row_off, right_half) {
-            (0, false) => Some(KeyCode::Char('1')),
-            (0, true) => Some(KeyCode::Char('2')),
-            (1, false) => Some(KeyCode::Char('3')),
-            (1, true) => Some(KeyCode::Char('4')),
-            (2, false) => Some(KeyCode::Char('5')),
-            (2, true) => Some(KeyCode::Char('6')),
-            (3, false) => Some(KeyCode::Char('7')),
-            (3, true) => Some(KeyCode::Esc),
-            _ => None,
-        },
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn wait_player_action(
     out: &mut io::Stdout, gfx: &mut ArenaGfx, team: &mut [Fighter], active: usize, e_team: &[Fighter], e_active: usize,
@@ -1687,28 +1705,17 @@ fn wait_player_action(
 
         if event::poll(Duration::from_millis(16)).unwrap_or(false) {
             if let Ok(ev) = event::read() {
-                let key_opt = match ev {
+                let code = match ev {
                     Event::Key(k) if k.kind == KeyEventKind::Press => {
                         if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')) {
                             return PlayerAction::Quit;
                         }
-                        Some(k.code)
+                        k.code
                     }
-                    Event::Mouse(me) if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) => {
-                        let (mr, mc, mw) = gfx.menu_rect;
-                        let mx = me.column as usize + 1;
-                        let my = me.row as usize + 1;
-                        if my >= mr && my < mr + 4 && mx >= mc && mx < mc + mw {
-                            map_tap_to_key(page, my - mr, mx >= mc + mw / 2, cw < 74)
-                        } else if page == MenuPage::Fight && my == mr.saturating_sub(2) {
-                            if mx < mc + mw / 2 { Some(KeyCode::Left) } else { Some(KeyCode::Right) }
-                        } else { None }
-                    }
-                    Event::Resize(_, _) => { gfx.invalidate(); force_ui = true; None }
-                    _ => None,
+                    Event::Resize(_, _) => { gfx.invalidate(); force_ui = true; continue; }
+                    _ => continue,
                 };
 
-                let Some(code) = key_opt else { continue; };
                 let muted = bgm.is_muted();
                 if matches!(code, KeyCode::Char('q') | KeyCode::Char('Q')) { return PlayerAction::Quit; }
                 if matches!(code, KeyCode::Char('m') | KeyCode::Char('M')) { bgm.toggle_mute(); force_ui = true; continue; }
@@ -2303,18 +2310,16 @@ fn show_post_battle_console(
             push_r(format!("{} {} {}", bv, center_str(&format!("★ {} added to PC Box! Inspect with `pokefact --box` ★", p2_name), cw).truecolor(90, 245, 130).bold(), bv));
         }
         push_r(format!("├{}┤", "─".repeat(w - 2)).truecolor(bcol.0, bcol.1, bcol.2).to_string());
-        push_r(format!("{} {} {}", bv, center_str("Replay saved (`--replay`)  |  Press [ENTER / SPACE / Q] or Tap to Continue", cw).truecolor(185, 210, 235).bold(), bv));
+        push_r(format!("{} {} {}", bv, center_str("Replay saved (`--replay`)  |  Press [ENTER / SPACE / Q] to Continue", cw).truecolor(185, 210, 235).bold(), bv));
         push_r(format!("╰{}╯", "─".repeat(w - 2)).truecolor(bcol.0, bcol.1, bcol.2).to_string());
         buf.push_str("\x1b[?2026l");
         let _ = out.write_all(buf.as_bytes());
         let _ = out.flush();
 
         if event::poll(Duration::from_millis(80)).unwrap_or(false) {
-            if let Ok(ev) = event::read() {
-                match ev {
-                    Event::Key(k) if k.kind == KeyEventKind::Press && matches!(k.code, KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc) => break,
-                    Event::Mouse(me) if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) => break,
-                    _ => {}
+            if let Ok(Event::Key(k)) = event::read() {
+                if k.kind == KeyEventKind::Press && matches!(k.code, KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc) {
+                    break;
                 }
             }
         }
@@ -2360,7 +2365,7 @@ fn run_interactive_duel(
         let bgm_lbl = if muted { "OFF" } else { track.name() };
         ai_sw_cd = ai_sw_cd.saturating_sub(1);
 
-        let ai_turn = |out: &mut io::Stdout, gfx: &mut ArenaGfx, team: &mut [Fighter], act: usize, e_team: &mut [Fighter], e_act: &mut usize, field: &mut FieldState, logs: &mut Vec<(String, Rgb)>, rng: &mut u32, stats: &mut MatchStats, cd: &mut u32| {
+        let ai_turn = |out: &mut io::Stdout, gfx: &mut ArenaGfx, team: &mut [Fighter], act: usize, e_team: &mut [Fighter], e_act: &mut usize, field: &mut FieldState, logs: &mut Vec<(String, Rgb)>, cur_mp: usize, rng: &mut u32, stats: &mut MatchStats, cd: &mut u32| {
             if let Some(ni) = ai_should_switch(e_team, *e_act, &team[act], *field, *cd) {
                 if e_team[*e_act].ability_is("regenerator") && e_team[*e_act].hp > 0 {
                     let h = e_team[*e_act].max_hp / 3;
@@ -2374,12 +2379,12 @@ fn run_interactive_duel(
                 push_log(logs, msg.clone(), e_team[*e_act].color);
                 if let Some(hm) = apply_entry_hazards(&mut e_team[*e_act], &mut field.p2) { push_log(logs, hm, (255, 120, 100)); }
                 if let Some(am) = apply_entry_abilities(&mut e_team[*e_act], &mut team[act], field) { push_log(logs, am, (255, 155, 110)); }
-                animate_pause(out, gfx, team, act, e_team, *e_act, title, *field, logs, &msg, e_team[*e_act].color, bgm_lbl, move_page, Pose::default(), Pose::default(), 0, 580);
+                animate_pause(out, gfx, team, act, e_team, *e_act, title, *field, logs, &msg, e_team[*e_act].color, bgm_lbl, cur_mp, Pose::default(), Pose::default(), 0, 580);
             } else {
                 let ai_i = ai_pick_move(&e_team[*e_act], &team[act], field.p2, field.p1, *field);
                 let e_mv = e_team[*e_act].moves[ai_i].clone();
                 if e_team[*e_act].moves[ai_i].pp > 0 { e_team[*e_act].moves[ai_i].pp -= 1; }
-                execute_move(out, gfx, team, act, e_team, *e_act, false, e_mv, title, field, logs, bgm_lbl, muted, move_page, rng, relics.crit_bonus, stats);
+                execute_move(out, gfx, team, act, e_team, *e_act, false, e_mv, title, field, logs, bgm_lbl, muted, cur_mp, rng, relics.crit_bonus, stats);
             }
         };
 
@@ -2399,7 +2404,7 @@ fn run_interactive_duel(
                 if let Some(am) = apply_entry_abilities(&mut team[*active], &mut e_team[e_active], &mut field) { push_log(&mut logs, am, (110, 235, 255)); }
                 let _ = spawn_play_cry(team[*active].id, team[*active].raw_slug.clone(), team[*active].cry_url.clone());
                 animate_pause(out, gfx, team, *active, e_team, e_active, title, field, &logs, &msg, team[*active].color, bgm_lbl, move_page, Pose::default(), Pose::default(), 0, 560);
-                if team[*active].hp > 0 { ai_turn(out, gfx, team, *active, e_team, &mut e_active, &mut field, &mut logs, &mut rng, &mut stats, &mut ai_sw_cd); }
+                if team[*active].hp > 0 { ai_turn(out, gfx, team, *active, e_team, &mut e_active, &mut field, &mut logs, move_page, &mut rng, &mut stats, &mut ai_sw_cd); }
                 stats.turns += 1;
             }
             PlayerAction::HyperPotion | PlayerAction::MaxPotion | PlayerAction::FullRestore | PlayerAction::MaxElixir | PlayerAction::XAttack | PlayerAction::XSpAtk | PlayerAction::XSpeed | PlayerAction::Revive => {
@@ -2422,7 +2427,7 @@ fn run_interactive_duel(
                 stats.replay_events.push(msg.clone());
                 push_log(&mut logs, msg.clone(), col);
                 animate_pause(out, gfx, team, *active, e_team, e_active, title, field, &logs, &msg, col, bgm_lbl, move_page, Pose { hop: 1, ..Pose::default() }, Pose::default(), 0, 620);
-                ai_turn(out, gfx, team, *active, e_team, &mut e_active, &mut field, &mut logs, &mut rng, &mut stats, &mut ai_sw_cd);
+                ai_turn(out, gfx, team, *active, e_team, &mut e_active, &mut field, &mut logs, move_page, &mut rng, &mut stats, &mut ai_sw_cd);
                 stats.turns += 1;
             }
             PlayerAction::ThrowBall(kind) => {
@@ -2459,7 +2464,7 @@ fn run_interactive_duel(
                     let msg = format!("{} broke free from {}!", e_team[e_active].name, bname);
                     push_log(&mut logs, msg.clone(), (255, 165, 85));
                     animate_pause(out, gfx, team, *active, e_team, e_active, title, field, &logs, &msg, (255, 165, 85), bgm_lbl, move_page, Pose::default(), Pose::default(), 0, 560);
-                    ai_turn(out, gfx, team, *active, e_team, &mut e_active, &mut field, &mut logs, &mut rng, &mut stats, &mut ai_sw_cd);
+                    ai_turn(out, gfx, team, *active, e_team, &mut e_active, &mut field, &mut logs, move_page, &mut rng, &mut stats, &mut ai_sw_cd);
                 }
             }
             PlayerAction::Move { page, slot } => {
@@ -2556,16 +2561,17 @@ fn run_interactive_duel(
     }
 }
 
-fn random_comp_specs(count: usize, exclude: &HashSet<String>) -> Vec<CustomMonSpec> {
+fn random_comp_specs(count: usize, exclude_species: &HashSet<String>) -> Vec<CustomMonSpec> {
     let mut seed = rand_seed();
     let mut picked: Vec<CustomMonSpec> = Vec::with_capacity(count);
-    let mut used = exclude.clone();
+    let mut used = exclude_species.clone();
     let mut guard = 0usize;
-    while picked.len() < count && guard < 120 {
+    while picked.len() < count && guard < 150 {
         guard += 1;
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let slug = COMP_AI_POOL[((seed >> 16) as usize) % COMP_AI_POOL.len()];
-        if used.insert(slug.to_string()) {
+        let sp = canonical_species_key(slug);
+        if used.insert(sp) {
             let is_sh = (seed >> 8) % 25 == 0;
             picked.push(CustomMonSpec {
                 slug: slug.to_string(), nickname: None, item: None, ability: None,
@@ -2576,54 +2582,116 @@ fn random_comp_specs(count: usize, exclude: &HashSet<String>) -> Vec<CustomMonSp
     picked
 }
 
-fn load_player_squad(spec: Option<&str>, max_len: usize, fallback: &[&str], shiny: bool) -> Vec<Fighter> {
-    let mut specs: Vec<CustomMonSpec> = match spec {
+fn dedup_specs_species(raw: Vec<CustomMonSpec>, max_len: usize) -> (Vec<CustomMonSpec>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut skipped = Vec::new();
+    for mut sp in raw {
+        sp.slug = normalize_form_query(&sp.slug);
+        let key = canonical_species_key(&sp.slug);
+        if sp.slug.is_empty() || key.is_empty() { continue; }
+        if !seen.insert(key) {
+            skipped.push(sp.slug);
+            continue;
+        }
+        out.push(sp);
+        if out.len() >= max_len { break; }
+    }
+    (out, skipped)
+}
+
+fn dedup_built_fighters(raw: Vec<Fighter>) -> (Vec<Fighter>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut skipped = Vec::new();
+    for f in raw {
+        if !seen.insert(f.species_key.clone()) {
+            skipped.push(f.name);
+            continue;
+        }
+        out.push(f);
+    }
+    (out, skipped)
+}
+
+fn load_player_squad(spec: Option<&str>, min_fill: usize, max_len: usize, fallback: &[&str], shiny: bool) -> (Vec<Fighter>, Vec<String>) {
+    let raw_specs: Vec<CustomMonSpec> = match spec {
         Some(s) if s.trim().eq_ignore_ascii_case("--team") => load_saved_team(None).unwrap_or_default(),
         Some(s) if s.trim().to_lowercase().starts_with("team:") => load_saved_team(Some(&s.trim()[5..])).unwrap_or_default(),
-        Some(s) if s.trim().eq_ignore_ascii_case("--box") => load_box_names().into_iter().take(max_len).map(|slug| CustomMonSpec { slug, nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny, moves: vec![] }).collect(),
-        Some(s) => s.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).take(max_len).map(|slug| CustomMonSpec { slug: slug.to_string(), nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny, moves: vec![] }).collect(),
+        Some(s) if s.trim().eq_ignore_ascii_case("--box") => load_box_names().into_iter().map(|slug| CustomMonSpec { slug, nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny, moves: vec![] }).collect(),
+        Some(s) => s.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).map(|slug| CustomMonSpec { slug: normalize_form_query(slug), nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny, moves: vec![] }).collect(),
         None => load_saved_team(None).unwrap_or_default(),
     };
-    for &fb in fallback {
-        if specs.len() >= max_len.min(fallback.len()) { break; }
-        if !specs.iter().any(|x| x.slug.eq_ignore_ascii_case(fb)) {
-            specs.push(CustomMonSpec { slug: fb.to_string(), nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny, moves: vec![] });
-        }
-    }
-    specs.truncate(max_len);
 
-    thread::scope(|s| {
+    let (mut specs, mut skipped) = dedup_specs_species(raw_specs, max_len);
+    let mut seen: HashSet<String> = specs.iter().map(|s| canonical_species_key(&s.slug)).collect();
+
+    let built_raw: Vec<Fighter> = thread::scope(|s| {
         let hs: Vec<_> = specs.iter().map(|sp| {
             let sp = sp.clone();
             s.spawn(move || fetch_pokemon(&sp.slug, false).map(|d| Fighter::build(d, true, shiny, 1.0, Some(&sp))))
         }).collect();
         hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
-    })
+    });
+    let (mut team, post_skip) = dedup_built_fighters(built_raw);
+    skipped.extend(post_skip);
+    for f in &team { seen.insert(f.species_key.clone()); }
+
+    let fill_target = min_fill.min(max_len);
+    if team.len() < fill_target {
+        let mut extra_specs = Vec::new();
+        for &fb in fallback {
+            if team.len() + extra_specs.len() >= fill_target { break; }
+            let k = canonical_species_key(fb);
+            if seen.insert(k) {
+                extra_specs.push(CustomMonSpec { slug: fb.to_string(), nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny, moves: vec![] });
+            }
+        }
+        let extra_built: Vec<Fighter> = thread::scope(|s| {
+            let hs: Vec<_> = extra_specs.iter().map(|sp| {
+                let sp = sp.clone();
+                s.spawn(move || fetch_pokemon(&sp.slug, false).map(|d| Fighter::build(d, true, shiny, 1.0, Some(&sp))))
+            }).collect();
+            hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+        });
+        for f in extra_built {
+            if !team.iter().any(|x| x.species_key == f.species_key) {
+                team.push(f);
+            }
+        }
+    }
+    team.truncate(max_len);
+    let _ = &mut specs;
+    (team, skipped)
 }
 
-fn load_enemy_squad(spec: Option<&str>, target_len: usize, exclude: &HashSet<String>, stat_mult: f32) -> Vec<Fighter> {
-    let mut specs: Vec<CustomMonSpec> = match spec {
+fn load_enemy_squad(spec: Option<&str>, target_len: usize, exclude_species: &HashSet<String>, stat_mult: f32) -> (Vec<Fighter>, Vec<String>) {
+    let raw_specs: Vec<CustomMonSpec> = match spec {
         Some(s) if s.trim().eq_ignore_ascii_case("--team") => load_saved_team(None).unwrap_or_default(),
         Some(s) if s.trim().to_lowercase().starts_with("team:") => load_saved_team(Some(&s.trim()[5..])).unwrap_or_default(),
-        Some(s) if s.trim().eq_ignore_ascii_case("--box") => load_box_names().into_iter().take(target_len).map(|slug| CustomMonSpec { slug, nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny: false, moves: vec![] }).collect(),
-        Some(s) => s.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).take(6).map(|slug| CustomMonSpec { slug: slug.to_string(), nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny: false, moves: vec![] }).collect(),
+        Some(s) if s.trim().eq_ignore_ascii_case("--box") => load_box_names().into_iter().map(|slug| CustomMonSpec { slug, nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny: false, moves: vec![] }).collect(),
+        Some(s) => s.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).map(|slug| CustomMonSpec { slug: normalize_form_query(slug), nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny: false, moves: vec![] }).collect(),
         None => vec![],
     };
+
+    let (mut specs, mut skipped) = dedup_specs_species(raw_specs, 6);
     if specs.len() < target_len {
-        let mut ex = exclude.clone();
-        for sp in &specs { ex.insert(sp.slug.to_lowercase()); }
-        let extra = random_comp_specs(target_len - specs.len(), &ex);
-        specs.extend(extra);
+        let mut ex = exclude_species.clone();
+        for sp in &specs { ex.insert(canonical_species_key(&sp.slug)); }
+        specs.extend(random_comp_specs(target_len - specs.len(), &ex));
     }
     specs.truncate(target_len.max(specs.len()).min(6));
 
-    thread::scope(|s| {
+    let built_raw: Vec<Fighter> = thread::scope(|s| {
         let hs: Vec<_> = specs.iter().map(|sp| {
             let sp = sp.clone();
             s.spawn(move || fetch_pokemon(&sp.slug, false).map(|d| Fighter::build(d, false, sp.shiny, stat_mult, Some(&sp))))
         }).collect();
         hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
-    })
+    });
+    let (team, post_skip) = dedup_built_fighters(built_raw);
+    skipped.extend(post_skip);
+    (team, skipped)
 }
 
 fn is_multi_spec(opt: Option<&str>) -> bool {
@@ -2633,6 +2701,18 @@ fn is_multi_spec(opt: Option<&str>) -> bool {
     }).unwrap_or(false)
 }
 
+fn warn_species_clause(skipped: &[String]) {
+    if !skipped.is_empty() {
+        println!(
+            "  {}",
+            format!("⚠ Species Clause: removed duplicate Pokemon ({}) — only 1 per species allowed.", skipped.join(", "))
+                .bright_yellow()
+                .bold()
+        );
+        thread::sleep(Duration::from_millis(900));
+    }
+}
+
 #[allow(dead_code)]
 pub fn run_3v3_mode(p1_spec: Option<&str>, p2_spec: Option<&str>, muted: bool, shiny: bool, bgm_override: Option<BgmTrack>) {
     let is_ranked = p2_spec.is_none();
@@ -2640,15 +2720,19 @@ pub fn run_3v3_mode(p1_spec: Option<&str>, p2_spec: Option<&str>, muted: bool, s
     pb.set_style(ProgressStyle::default_spinner().template("{spinner:.cyan} Assembling Custom 3v3 Pro Arena & Squads...").unwrap());
     pb.enable_steady_tick(Duration::from_millis(80));
 
-    let mut team = load_player_squad(p1_spec, 3, &["gengar", "charizard-mega-x", "lucario"], shiny);
+    let (mut team, p_skip) = load_player_squad(p1_spec, 3, 3, &["gengar", "charizard-mega-x", "lucario", "garchomp", "tyranitar"], shiny);
     if team.is_empty() {
         pb.finish_and_clear();
         eprintln!("  {}", "Could not load your 3v3 squad.".red().bold());
         return;
     }
-    let exclude: HashSet<String> = team.iter().map(|f| f.raw_slug.to_lowercase()).collect();
-    let mut e_team = load_enemy_squad(p2_spec, 3, &exclude, 1.0);
+    let exclude: HashSet<String> = team.iter().map(|f| f.species_key.clone()).collect();
+    let (mut e_team, e_skip) = load_enemy_squad(p2_spec, 3, &exclude, 1.0);
     pb.finish_and_clear();
+
+    let all_skip: Vec<String> = p_skip.into_iter().chain(e_skip).collect();
+    warn_species_clause(&all_skip);
+
     if e_team.is_empty() {
         eprintln!("  {}", "Could not load opposing 3v3 squad.".red().bold());
         return;
@@ -2697,16 +2781,20 @@ pub fn run_fight_mode(p1_opt: Option<&str>, p2_opt: Option<&str>, muted: bool, s
         let pb = ProgressBar::new_spinner();
         pb.set_style(ProgressStyle::default_spinner().template("{spinner:.cyan} Loading Multi-Squad Pro Arena...").unwrap());
         pb.enable_steady_tick(Duration::from_millis(80));
-        let mut team = load_player_squad(p1_opt, 6, &["gengar"], shiny);
+        let (mut team, p_skip) = load_player_squad(p1_opt, 1, 6, &["gengar"], shiny);
         if team.is_empty() {
             pb.finish_and_clear();
             eprintln!("  {}", "Could not load your battle squad.".red().bold());
             return;
         }
-        let exclude: HashSet<String> = team.iter().map(|f| f.raw_slug.to_lowercase()).collect();
+        let exclude: HashSet<String> = team.iter().map(|f| f.species_key.clone()).collect();
         let target_e = if p2_opt.is_none() { team.len() } else { 1 };
-        let mut e_team = load_enemy_squad(p2_opt, target_e, &exclude, 1.0);
+        let (mut e_team, e_skip) = load_enemy_squad(p2_opt, target_e, &exclude, 1.0);
         pb.finish_and_clear();
+
+        let all_skip: Vec<String> = p_skip.into_iter().chain(e_skip).collect();
+        warn_species_clause(&all_skip);
+
         if e_team.is_empty() {
             eprintln!("  {}", "Could not load opponent battle squad.".red().bold());
             return;
@@ -2755,8 +2843,8 @@ pub fn run_fight_mode(p1_opt: Option<&str>, p2_opt: Option<&str>, muted: bool, s
         if bx.is_empty() { ((rand_seed().wrapping_add(off as u32) % 1025) + 1).to_string() }
         else { bx[(rand_seed() as usize + off) % bx.len()].clone() }
     };
-    let p1_q = match p1_opt { Some("--box") => pick_box(0), Some(q) => q.to_string(), None => ((rand_seed() % 1025) + 1).to_string() };
-    let p2_q = match p2_opt { Some("--box") => pick_box(7), Some(q) => q.to_string(), None => ((rand_seed().wrapping_mul(31) % 1025) + 1).to_string() };
+    let p1_q = match p1_opt { Some("--box") => pick_box(0), Some(q) => normalize_form_query(q), None => ((rand_seed() % 1025) + 1).to_string() };
+    let p2_q = match p2_opt { Some("--box") => pick_box(7), Some(q) => normalize_form_query(q), None => ((rand_seed().wrapping_mul(31) % 1025) + 1).to_string() };
 
     let pb = ProgressBar::new_spinner();
     pb.set_style(ProgressStyle::default_spinner().template("{spinner:.cyan} Loading Pro Arena, Movesets & Sprites...").unwrap());
@@ -2835,8 +2923,9 @@ pub fn run_champion_mode(champ_name: &str, team_spec: Option<&str>, muted: bool,
     let pb = ProgressBar::new_spinner();
     pb.set_style(ProgressStyle::default_spinner().template("{spinner:.yellow} Summoning 6v6 Champion Stadium...").unwrap());
     pb.enable_steady_tick(Duration::from_millis(80));
-    let (mut p_team, mut c_team) = thread::scope(|s| {
-        let h1 = s.spawn(|| load_player_squad(team_spec, 6, &["gengar", "charizard-mega-x", "lucario", "garchomp", "greninja", "tyranitar"], shiny));
+    let min_fill = if team_spec.is_none() { 6 } else { 1 };
+    let ((mut p_team, p_skip), mut c_team) = thread::scope(|s| {
+        let h1 = s.spawn(|| load_player_squad(team_spec, min_fill, 6, &["gengar", "charizard-mega-x", "lucario", "garchomp", "greninja", "tyranitar"], shiny));
         let h2 = s.spawn(|| {
             let hs: Vec<_> = roster.iter().map(|&slug| {
                 s.spawn(move || fetch_pokemon(slug, false).map(|d| Fighter::build(d, false, false, 1.04, None)))
@@ -2846,6 +2935,8 @@ pub fn run_champion_mode(champ_name: &str, team_spec: Option<&str>, muted: bool,
         (h1.join().unwrap_or_default(), h2.join().unwrap_or_default())
     });
     pb.finish_and_clear();
+    warn_species_clause(&p_skip);
+
     if p_team.is_empty() || c_team.is_empty() {
         eprintln!("  {}", "Could not assemble Champion battle squads.".red().bold());
         return;
@@ -2958,8 +3049,10 @@ pub fn run_tower_mode(team_spec: Option<&str>, muted: bool, shiny: bool, bgm_ove
     let pb = ProgressBar::new_spinner();
     pb.set_style(ProgressStyle::default_spinner().template("{spinner:.magenta} Assembling Pro Battle Tower squad...").unwrap());
     pb.enable_steady_tick(Duration::from_millis(80));
-    let mut team = load_player_squad(team_spec, 3, &["gengar", "charizard-mega-x", "lucario"], shiny);
+    let (mut team, p_skip) = load_player_squad(team_spec, 3, 3, &["gengar", "charizard-mega-x", "lucario", "garchomp", "tyranitar"], shiny);
     pb.finish_and_clear();
+    warn_species_clause(&p_skip);
+
     if team.is_empty() { eprintln!("  {}", "Could not load your Battle Tower team.".red().bold()); return; }
 
     let bosses = ["scizor", "garchomp", "tyranitar", "metagross-mega", "dragapult", "rayquaza", "mewtwo-mega-y", "arceus", "necrozma-ultra", "eternatus"];
