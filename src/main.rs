@@ -16,6 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 use colored::*;
+use image::GenericImageView;
 use indicatif::{ProgressBar, ProgressStyle};
 use regex::Regex;
 #[cfg(not(target_os = "android"))]
@@ -241,60 +242,110 @@ fn title_case_slug(s: &str) -> String {
 }
 
 pub fn normalize_form_query(raw: &str) -> String {
-    let cleaned = raw.trim().to_lowercase().replace(['_', ' '], "-");
+    let cleaned = raw
+        .trim()
+        .to_lowercase()
+        .replace('é', "e")
+        .replace(['\'', '.', ':'], "")
+        .replace(['_', ' '], "-");
     let parts: Vec<&str> = cleaned.split('-').filter(|s| !s.is_empty()).collect();
     if parts.is_empty() {
         return String::new();
     }
     if parts.len() == 1 {
-        return parts[0].to_string();
+        let s = parts[0];
+        if let Some(rest) = s.strip_suffix("megax") {
+            if !rest.is_empty() {
+                return format!("{}-mega-x", rest);
+            }
+        }
+        if let Some(rest) = s.strip_suffix("megay") {
+            if !rest.is_empty() {
+                return format!("{}-mega-y", rest);
+            }
+        }
+        return s.to_string();
     }
 
     let joined = parts.join("-");
     match joined.as_str() {
         "ash-greninja" | "greninja-ash" => return "greninja-battle-bond".into(),
-        "dusk-mane-necrozma" | "necrozma-dusk-mane" | "necrozma-duskmane" => {
+        "dusk-mane-necrozma" | "necrozma-dusk-mane" | "necrozma-duskmane" | "dusk-necrozma" => {
             return "necrozma-dusk".into()
         }
-        "dawn-wings-necrozma" | "necrozma-dawn-wings" | "necrozma-dawnwings" => {
+        "dawn-wings-necrozma" | "necrozma-dawn-wings" | "necrozma-dawnwings" | "dawn-necrozma" => {
             return "necrozma-dawn".into()
         }
-        "ultra-necrozma" => return "necrozma-ultra".into(),
-        "ice-rider-calyrex" | "calyrex-ice-rider" => return "calyrex-ice".into(),
-        "shadow-rider-calyrex" | "calyrex-shadow-rider" => return "calyrex-shadow".into(),
-        "black-kyurem" => return "kyurem-black".into(),
-        "white-kyurem" => return "kyurem-white".into(),
-        "eternamax-eternatus" => return "eternatus-eternamax".into(),
-        "rapid-strike-urshifu" => return "urshifu-rapid-strike".into(),
-        "single-strike-urshifu" => return "urshifu-single-strike".into(),
+        "ultra-necrozma" | "necrozma-ultra" => return "necrozma-ultra".into(),
+        "ice-rider-calyrex" | "calyrex-ice-rider" | "ice-calyrex" => return "calyrex-ice".into(),
+        "shadow-rider-calyrex" | "calyrex-shadow-rider" | "shadow-calyrex" => {
+            return "calyrex-shadow".into()
+        }
+        "black-kyurem" | "kyurem-black" => return "kyurem-black".into(),
+        "white-kyurem" | "kyurem-white" => return "kyurem-white".into(),
+        "eternamax-eternatus" | "eternatus-eternamax" => return "eternatus-eternamax".into(),
+        "rapid-strike-urshifu" | "urshifu-rapid-strike" => return "urshifu-rapid-strike".into(),
+        "single-strike-urshifu" | "urshifu-single-strike" => return "urshifu-single-strike".into(),
         "gmax-rapid-strike-urshifu" | "urshifu-gmax-rapid" => {
             return "urshifu-rapid-strike-gmax".into()
         }
         "gmax-single-strike-urshifu" | "urshifu-gmax" => {
             return "urshifu-single-strike-gmax".into()
         }
+        "bloodmoon-ursaluna" | "ursaluna-bloodmoon" => return "ursaluna-bloodmoon".into(),
+        "sky-shaymin" | "shaymin-sky" => return "shaymin-sky".into(),
+        "unbound-hoopa" | "hoopa-unbound" => return "hoopa-unbound".into(),
+        "complete-zygarde" | "100-zygarde" | "zygarde-100" => return "zygarde-complete".into(),
+        "10-zygarde" | "zygarde-10" => return "zygarde-10".into(),
+        "attack-deoxys" => return "deoxys-attack".into(),
+        "defense-deoxys" => return "deoxys-defense".into(),
+        "speed-deoxys" => return "deoxys-speed".into(),
         _ => {}
     }
 
-    match parts[0] {
-        "mega" => {
-            if parts.len() >= 3 && matches!(*parts.last().unwrap(), "x" | "y") {
-                let xy = *parts.last().unwrap();
-                let base = parts[1..parts.len() - 1].join("-");
-                return format!("{}-mega-{}", base, xy);
+    // Universal Mega parser: handles "mega mewtwo x", "mega-x-mewtwo", "mewtwo mega x",
+    // "mewtwo x mega", "megax mewtwo", "charizard-megay", "mega gengar", etc.
+    let has_mega = parts.iter().any(|&p| matches!(p, "mega" | "megax" | "megay"));
+    if has_mega {
+        let mut xy: Option<&str> = None;
+        let mut base_parts: Vec<&str> = Vec::new();
+        for &p in &parts {
+            match p {
+                "mega" => {}
+                "megax" => xy = Some("x"),
+                "megay" => xy = Some("y"),
+                "x" | "y" => xy = Some(p),
+                other => base_parts.push(other),
             }
-            return format!("{}-mega", parts[1..].join("-"));
         }
-        "gmax" | "gigantamax" => return format!("{}-gmax", parts[1..].join("-")),
-        "alola" | "alolan" => return format!("{}-alola", parts[1..].join("-")),
-        "galar" | "galarian" => return format!("{}-galar", parts[1..].join("-")),
-        "hisui" | "hisuian" => return format!("{}-hisui", parts[1..].join("-")),
-        "paldea" | "paldean" => return format!("{}-paldea", parts[1..].join("-")),
-        "primal" => return format!("{}-primal", parts[1..].join("-")),
-        "origin" => return format!("{}-origin", parts[1..].join("-")),
-        "crowned" => return format!("{}-crowned", parts[1..].join("-")),
-        "therian" => return format!("{}-therian", parts[1..].join("-")),
-        _ => {}
+        if !base_parts.is_empty() {
+            let base = base_parts.join("-");
+            return match xy {
+                Some(v) => format!("{}-mega-{}", base, v),
+                None => format!("{}-mega", base),
+            };
+        }
+    }
+
+    // Universal Regional / Special Form modifier (prefix OR suffix)
+    let modifiers: &[(&[&str], &str)] = &[
+        (&["gmax", "gigantamax"], "gmax"),
+        (&["alola", "alolan"], "alola"),
+        (&["galar", "galarian"], "galar"),
+        (&["hisui", "hisuian"], "hisui"),
+        (&["paldea", "paldean"], "paldea"),
+        (&["primal"], "primal"),
+        (&["origin"], "origin"),
+        (&["crowned"], "crowned"),
+        (&["therian"], "therian"),
+    ];
+    for &(aliases, canon) in modifiers {
+        if aliases.contains(&parts[0]) && parts.len() >= 2 {
+            return format!("{}-{}", parts[1..].join("-"), canon);
+        }
+        if aliases.contains(parts.last().unwrap()) && parts.len() >= 2 {
+            return format!("{}-{}", parts[..parts.len() - 1].join("-"), canon);
+        }
     }
 
     if let Some(rest) = joined.strip_suffix("-megax") {
@@ -302,21 +353,6 @@ pub fn normalize_form_query(raw: &str) -> String {
     }
     if let Some(rest) = joined.strip_suffix("-megay") {
         return format!("{}-mega-y", rest);
-    }
-    if let Some(rest) = joined.strip_suffix("-gigantamax") {
-        return format!("{}-gmax", rest);
-    }
-    if let Some(rest) = joined.strip_suffix("-alolan") {
-        return format!("{}-alola", rest);
-    }
-    if let Some(rest) = joined.strip_suffix("-galarian") {
-        return format!("{}-galar", rest);
-    }
-    if let Some(rest) = joined.strip_suffix("-hisuian") {
-        return format!("{}-hisui", rest);
-    }
-    if let Some(rest) = joined.strip_suffix("-paldean") {
-        return format!("{}-paldea", rest);
     }
 
     joined
@@ -361,7 +397,7 @@ pub fn showdown_slug(raw_slug: &str) -> String {
         "-crowned", "-therian", "-black", "-white", "-ultra", "-ice", "-shadow", "-eternamax",
         "-attack", "-defense", "-speed", "-blade", "-stellar", "-heat", "-wash", "-frost",
         "-fan", "-mow", "-sky", "-midnight", "-dusk", "-school", "-hero", "-unbound",
-        "-complete", "-10", "-resolute", "-pirouette",
+        "-complete", "-10", "-resolute", "-pirouette", "-bloodmoon",
     ] {
         if let Some(base) = s.strip_suffix(suf) {
             let b: String = base.chars().filter(|c| c.is_alphanumeric()).collect();
@@ -1773,24 +1809,21 @@ fn push_move_block(
 
 fn render_dynamic_image(
     img: &image::DynamicImage,
-    max_w: u32,
-    max_px_h: u32,
+    max_cols: u32,
+    max_rows: u32,
     max_upscale: f32,
 ) -> (usize, Vec<String>) {
     let (cw, ch) = img.dimensions();
-    let (tw, th) = if cw <= max_w && ch <= max_px_h {
-        let k = (max_w / cw.max(1)).min(max_px_h / ch.max(1)).max(1);
-        let sc = (k as f32).min(max_upscale).max(1.0);
-        let w = ((cw as f32 * sc).round() as u32).clamp(4, max_w.max(4));
-        let raw_h = ((ch as f32 * sc).round() as u32).clamp(4, max_px_h.max(4));
-        (w, (((raw_h + 1) / 2) * 2).clamp(4, max_px_h.max(4)))
-    } else {
-        let sc = (max_w.max(4) as f32 / cw.max(1) as f32).min(max_px_h.max(4) as f32 / ch.max(1) as f32);
-        let w = ((cw as f32 * sc).round() as u32).clamp(4, max_w.max(4));
-        let raw_h = ((ch as f32 * sc).round() as u32).clamp(4, max_px_h.max(4));
-        (w, (((raw_h + 1) / 2) * 2).clamp(4, max_px_h.max(4)))
-    };
-    let resized = graphics::resize_hq(img, tw, th);
+    let max_sq_w = max_cols.max(8) as f32;
+    let max_sq_h = (max_rows.max(4) * 2) as f32;
+    let sc = (max_sq_w / cw.max(1) as f32)
+        .min(max_sq_h / ch.max(1) as f32)
+        .min(max_upscale);
+    let out_cols = ((cw as f32 * sc).round() as u32).clamp(4, max_cols.max(4));
+    let out_rows = (((ch as f32 * sc) / 2.0).round() as u32).clamp(2, max_rows.max(2));
+    let px_w = out_cols * 2;
+    let px_h = out_rows * 2;
+    let resized = graphics::resize_pixel_crisp(img, px_w, px_h);
     graphics::render_image_quadrant(&resized, false)
 }
 
@@ -2218,9 +2251,9 @@ fn display_pokemon_inner(
     println!();
 
     let rendered_gfx = if hd_mode {
-        render_hd_artwork(data, shiny_only, box_total)
+        graphics::render_hd_artwork(data, shiny_only, box_total)
     } else if tw >= 44 {
-        render_pixel_gallery(data, shiny_only, wild_shiny, box_total)
+        graphics::render_pixel_gallery(data, shiny_only, wild_shiny, box_total)
     } else {
         false
     };
@@ -2235,12 +2268,12 @@ fn display_pokemon_inner(
         let base_norm_urls = if hd_mode {
             vec![norm_hd.to_string(), norm_sp.to_string()]
         } else {
-            pixel_sprite_candidates(raw_slug, norm_sp, norm_hd, false)
+            graphics::pixel_sprite_candidates(raw_slug, norm_sp, norm_hd, false)
         };
         let base_shiny_urls = if hd_mode {
             vec![shiny_hd.to_string(), shiny_sp.to_string(), norm_hd.to_string()]
         } else {
-            pixel_sprite_candidates(raw_slug, shiny_sp, shiny_hd, true)
+            graphics::pixel_sprite_candidates(raw_slug, shiny_sp, shiny_hd, true)
         };
 
         if shiny_only {
@@ -2262,7 +2295,7 @@ fn display_pokemon_inner(
                     if hd_mode {
                         vec![fhds.to_string(), fhd.to_string(), fps.to_string(), fp.to_string()]
                     } else {
-                        let mut u = pixel_sprite_candidates(fslug, fps, fhds, true);
+                        let mut u = graphics::pixel_sprite_candidates(fslug, fps, fhds, true);
                         if !fp.is_empty() { u.push(fp.to_string()); }
                         if !fhd.is_empty() { u.push(fhd.to_string()); }
                         u
@@ -2270,7 +2303,7 @@ fn display_pokemon_inner(
                 } else if hd_mode {
                     vec![fhd.to_string(), fp.to_string()]
                 } else {
-                    pixel_sprite_candidates(fslug, fp, fhd, false)
+                    graphics::pixel_sprite_candidates(fslug, fp, fhd, false)
                 };
                 if urls.iter().any(|u| !u.is_empty()) {
                     let tag = if shiny_only { format!("{} SHINY", lbl) } else { lbl.to_string() };
@@ -2294,16 +2327,15 @@ fn display_pokemon_inner(
             2
         };
         let gap: usize = if tw >= 120 { 6 } else { 4 };
-        let max_tile_w: u32 = ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols)
-            .clamp(24, if cols == 1 { 96 } else if cols == 2 { 86 } else if cols == 3 { 64 } else { 52 })
+        let max_tile_cols: u32 = ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols)
+            .clamp(22, if cols == 1 { 56 } else if cols == 2 { 48 } else if cols == 3 { 40 } else { 34 })
             as u32;
-        let max_rows: usize = if th >= 52 { 34 }
-            else if th >= 42 { 29 }
-            else if th >= 32 { 24 }
-            else if th >= 24 { 19 }
-            else { 14 };
-        let max_px_h: u32 = (max_rows * 2) as u32;
-        let max_upscale: f32 = if tw >= 140 && th >= 34 { 3.0 } else if tw >= 96 && th >= 24 { 2.0 } else { 1.5 };
+        let max_rows: u32 = if th >= 52 { 24 }
+            else if th >= 42 { 21 }
+            else if th >= 32 { 18 }
+            else if th >= 24 { 15 }
+            else { 12 };
+        let max_upscale: f32 = if tw >= 140 && th >= 34 { 1.5 } else { 1.0 };
 
         let mut sprites: Vec<(String, usize, Vec<String>)> = Vec::new();
         for chunk in jobs.chunks(8) {
@@ -2314,7 +2346,7 @@ fn display_pokemon_inner(
                         let (l, us) = (l.clone(), us.clone());
                         s.spawn(move || {
                             graphics::fetch_first_image(&us).map(|img| {
-                                let (w, ln) = render_dynamic_image(&img, max_tile_w, max_px_h, max_upscale);
+                                let (w, ln) = render_dynamic_image(&img, max_tile_cols, max_rows, max_upscale);
                                 (l, w, ln)
                             })
                         })
@@ -2349,7 +2381,7 @@ pub fn rand_seed() -> u32 {
 
 fn print_help() {
     println!("\n  {}", "POKEFACT PRO — TERMINAL POKEDEX, ESPORTS SIMULATOR & ONLINE PVP".bright_cyan().bold());
-    println!("  {}\n", "Forms & PvP: mewtwo-mega-x, charizard-gmax, --3v3, --champion, --host, --join <code|ip>".dimmed());
+    println!("  {}\n", "Natural forms: \"mega mewtwo x\", mega-x-mewtwo, charizard-gmax, alolan-raichu".dimmed());
     println!("  {}", "1. POKEDEX LOOKUPS, SHOWCASE & FORM ANIMATIONS".yellow().bold());
     println!("    pokefact                            Random Pokemon (1/25 Shiny chance)");
     println!("    pokefact <name/form> | -p <form>    Lookup any Pokemon or Mega/Gmax/Regional form");
@@ -2357,16 +2389,18 @@ fn print_help() {
     println!("    pokefact --showcase [form]          Wallpaper & Lore desk showcase ([F] Forms, [S] Shiny, [H] HD)");
     println!("    Flags: -hd/--hd  -a (cry)  --animate (10s)  --infi (loop)  --shiny/-s  --all  --export  -r");
     println!("\n  {}", "2. BATTLES, 3v3, TOWER, CHAMPIONS & WORLDWIDE PVP".yellow().bold());
-    println!("    pokefact --battle [p1|--team|--box] [p2]   Playable RPG / Squad battle");
-    println!("    pokefact --3v3 [m1,m2,m3|--team] [e1,e2,e3] Custom 3v3 tactical battle");
+    println!("    pokefact --battle [p1|--team|--box] [p2]     Playable RPG / Squad battle (Species Clause)");
+    println!("    pokefact --3v3 [m1,m2,m3|--team] [e1,e2,e3]  Custom 3v3 tactical battle");
     println!("    pokefact --champion <red|cynthia|steven|leon> [--team]  6v6 Champion Boss mode");
-    println!("    pokefact --tower [p1,p2,p3|--team|--box]  Battle Tower gauntlet");
-    println!("    pokefact <p1> --vs <p2> [--animate] [--infi]  AI vs AI duel & live broadcast");
-    println!("    pokefact --host [squad|--team] [--lan]  |  --join <code|ip>  Worldwide or LAN PvP");
+    println!("    pokefact --tower [p1,p2,p3|--team|--box]     Battle Tower gauntlet");
+    println!("    pokefact <p1> --vs <p2> [--animate] [--infi] AI vs AI duel & live broadcast");
+    println!("    pokefact --host [squad|--team] [--lan]       Host Worldwide Room or LAN PvP");
+    println!("    pokefact --join <code|ip> [squad|--team]     Join Worldwide Room or LAN PvP");
     println!("\n  {}", "3. PC BOX, TEAMBUILDER, TRAINER CARD, REPLAYS & RADIO".yellow().bold());
-    println!("    pokefact --box  |  --team [import]  |  --card  |  --replay [#]  |  --dispstreak  |  --history");
+    println!("    pokefact --box | --team [import] | --card | --replay [#] | --dispstreak | --history");
     println!("    pokefact --bgm [wild|rival|gym|elite4|champion|legendary|frontier|lavender]");
-    println!("    pokefact --quiz [-a] | --daily [-a] [-hd] | --calc <p1> \"<move>\" <p2> | --type <t1> [t2]\n");
+    println!("    pokefact --quiz [-a] | --daily [-a] [-hd] | --calc <p1> \"<move>\" <p2> | --type <t1> [t2]");
+    println!("    pokefact <name> --catch | --fetch [name] | --banner [name]\n");
 }
 
 fn is_bgm_track_word(s: &str) -> bool {
@@ -2381,6 +2415,15 @@ fn is_bgm_track_word(s: &str) -> bool {
 fn is_squad_arg(s: &str) -> bool {
     let low = s.trim().to_lowercase();
     low == "--box" || low == "--team" || low.starts_with("team:") || low.contains(',')
+}
+
+fn collect_mode_args<'a>(args: &'a [String], start: usize, bgm_consumed_idx: Option<usize>) -> Vec<&'a str> {
+    args.iter()
+        .enumerate()
+        .skip(start)
+        .filter(|(idx, s)| Some(*idx) != bgm_consumed_idx && (is_squad_arg(s) || !s.starts_with('-')))
+        .map(|(_, s)| s.as_str())
+        .collect()
 }
 
 fn main() {
@@ -2454,77 +2497,53 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--card") {
-        run_trainer_card();
-        return;
-    }
-    if let Some(pos) = args.iter().position(|a| a == "--team") {
-        let sub = args.get(pos + 1).filter(|s| !s.starts_with('-')).map(|s| s.as_str());
-        run_team_mode(sub);
+        modes::run_trainer_card();
         return;
     }
     if let Some(pos) = args.iter().position(|a| a == "--replay") {
         let id = args.get(pos + 1).filter(|s| !s.starts_with('-')).map(|s| s.as_str());
-        run_replay_mode(id);
-        return;
-    }
-    if let Some(pos) = args.iter().position(|a| a == "--champion") {
-        let champ = args.get(pos + 1).filter(|s| !s.starts_with('-')).map(|s| s.as_str()).unwrap_or("cynthia");
-        let tspec = args.get(pos + 2).filter(|s| is_squad_arg(s) || !s.starts_with('-')).map(|s| s.as_str());
-        run_champion_mode(champ, tspec, muted, shiny_mode, bgm_override);
-        return;
-    }
-    if let Some(pos) = args.iter().position(|a| a == "--3v3") {
-        let rest: Vec<&str> = args
-            .iter()
-            .enumerate()
-            .skip(pos + 1)
-            .filter(|(idx, s)| Some(*idx) != bgm_consumed_idx && (is_squad_arg(s) || !s.starts_with('-')))
-            .map(|(_, s)| s.as_str())
-            .collect();
-        run_3v3_mode(rest.first().copied(), rest.get(1).copied(), muted, shiny_mode, bgm_override);
-        return;
-    }
-    if let Some(pos) = args.iter().position(|a| a == "--host") {
-        let tspec = args
-            .iter()
-            .enumerate()
-            .skip(pos + 1)
-            .find(|(idx, s)| Some(*idx) != bgm_consumed_idx && (is_squad_arg(s) || !s.starts_with('-')))
-            .map(|(_, s)| s.as_str());
-        run_host_mode(tspec, lan_only, None, muted, shiny_mode, bgm_override);
-        return;
-    }
-    if let Some(pos) = args.iter().position(|a| a == "--join") {
-        let Some(target) = args
-            .iter()
-            .enumerate()
-            .skip(pos + 1)
-            .find(|(idx, s)| Some(*idx) != bgm_consumed_idx && !s.starts_with('-'))
-            .map(|(_, s)| s.as_str())
-        else {
-            eprintln!("  {}", "Usage: pokefact --join <room-code|host-ip> [squad|--team|--box]".red());
-            return;
-        };
-        let tspec = args
-            .iter()
-            .enumerate()
-            .skip(pos + 2)
-            .find(|(idx, s)| Some(*idx) != bgm_consumed_idx && (is_squad_arg(s) || !s.starts_with('-')))
-            .map(|(_, s)| s.as_str());
-        run_join_mode(target, tspec, muted, shiny_mode, bgm_override);
+        battle::run_replay_mode(id);
         return;
     }
 
+    // Battle, Tower, Champion & Online PvP modes FIRST so `--team` / `--box` work as squad args
+    if let Some(pos) = args.iter().position(|a| a == "--host") {
+        let rest = collect_mode_args(&args, pos + 1, bgm_consumed_idx);
+        let tspec = if rest.is_empty() { None } else if rest.len() == 1 { Some(rest[0].to_string()) } else { Some(rest.join(",")) };
+        net::run_host_mode(tspec.as_deref(), lan_only, None, muted, shiny_mode, bgm_override);
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--join") {
+        let rest = collect_mode_args(&args, pos + 1, bgm_consumed_idx);
+        let Some(&target) = rest.first() else {
+            eprintln!("  {}", "Usage: pokefact --join <room-code|host-ip> [squad|--team|--box]".red());
+            return;
+        };
+        let tspec = if rest.len() <= 1 { None } else if rest.len() == 2 { Some(rest[1].to_string()) } else { Some(rest[1..].join(",")) };
+        net::run_join_mode(target, tspec.as_deref(), muted, shiny_mode, bgm_override);
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--champion") {
+        let rest = collect_mode_args(&args, pos + 1, bgm_consumed_idx);
+        let champ = rest.first().copied().unwrap_or("cynthia");
+        let tspec = if rest.len() <= 1 { None } else if rest.len() == 2 { Some(rest[1].to_string()) } else { Some(rest[1..].join(",")) };
+        battle::run_champion_mode(champ, tspec.as_deref(), muted, shiny_mode, bgm_override);
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--3v3") {
+        let rest = collect_mode_args(&args, pos + 1, bgm_consumed_idx);
+        battle::run_3v3_mode(rest.first().copied(), rest.get(1).copied(), muted, shiny_mode, bgm_override);
+        return;
+    }
     if let Some(pos) = args.iter().position(|a| a == "--tower" || a == "--gauntlet") {
-        let rest: Vec<&str> = args
-            .iter()
-            .enumerate()
-            .skip(pos + 1)
-            .filter(|(idx, s)| Some(*idx) != bgm_consumed_idx && (is_squad_arg(s) || !s.starts_with('-')))
-            .map(|(_, s)| s.as_str())
-            .collect();
+        let rest = collect_mode_args(&args, pos + 1, bgm_consumed_idx);
         let team_spec = if rest.is_empty() { None } else { Some(rest.join(",")) };
         battle::run_tower_mode(team_spec.as_deref(), muted, shiny_mode, bgm_override);
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--battle" || a == "--fight") {
+        let rest = collect_mode_args(&args, pos + 1, bgm_consumed_idx);
+        battle::run_fight_mode(rest.first().copied(), rest.get(1).copied(), muted, shiny_mode, bgm_override);
         return;
     }
 
@@ -2540,52 +2559,6 @@ fn main() {
         return;
     }
 
-    if let Some(pos) = args.iter().position(|a| a == "--battle" || a == "--fight") {
-        let rest: Vec<&str> = args
-            .iter()
-            .enumerate()
-            .skip(pos + 1)
-            .filter(|(idx, s)| Some(*idx) != bgm_consumed_idx && (is_squad_arg(s) || !s.starts_with('-')))
-            .map(|(_, s)| s.as_str())
-            .collect();
-        battle::run_fight_mode(rest.first().copied(), rest.get(1).copied(), muted, shiny_mode, bgm_override);
-        return;
-    }
-
-    if args.iter().any(|a| a == "--quiz" || a == "-q") {
-        modes::run_quiz_mode(play_audio);
-        return;
-    }
-    if args.iter().any(|a| a == "--box" || a == "-b") {
-        modes::show_box();
-        return;
-    }
-    if args.iter().any(|a| a == "--daily") {
-        modes::run_daily_mode(play_audio, hd_mode);
-        return;
-    }
-
-    if let Some(pos) = args.iter().position(|a| a == "--calc") {
-        if pos + 3 < args.len() {
-            modes::run_calc_mode(&args[pos + 1], &args[pos + 2], &args[pos + 3]);
-            return;
-        }
-        eprintln!("  {}", "Usage: pokefact --calc mewtwo-mega-x \"close combat\" charizard-gmax".red());
-        return;
-    }
-    if let Some(pos) = args.iter().position(|a| a == "--type") {
-        let t_args: Vec<String> = args[pos + 1..].iter().take_while(|a| !a.starts_with('-')).cloned().collect();
-        modes::run_type_sandbox(&t_args);
-        return;
-    }
-    if let Some(pos) = args.iter().position(|a| a == "--fetch") {
-        modes::run_fetch_mode(args.get(pos + 1).filter(|a| !a.starts_with('-')).cloned());
-        return;
-    }
-    if let Some(pos) = args.iter().position(|a| a == "--banner") {
-        modes::run_banner_mode(args.get(pos + 1).filter(|a| !a.starts_with('-')).cloned());
-        return;
-    }
     if let Some(pos) = args.iter().position(|a| a == "--vs") {
         let left: Vec<&str> = args[..pos]
             .iter()
@@ -2611,8 +2584,47 @@ fn main() {
         return;
     }
 
+    // Standalone RPG & Utility modes
+    if let Some(pos) = args.iter().position(|a| a == "--team") {
+        let sub = args.get(pos + 1).filter(|s| !s.starts_with('-')).map(|s| s.as_str());
+        modes::run_team_mode(sub);
+        return;
+    }
+    if args.iter().any(|a| a == "--box" || a == "-b") {
+        modes::show_box();
+        return;
+    }
+    if args.iter().any(|a| a == "--quiz" || a == "-q") {
+        modes::run_quiz_mode(play_audio);
+        return;
+    }
+    if args.iter().any(|a| a == "--daily") {
+        modes::run_daily_mode(play_audio, hd_mode);
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--calc") {
+        if pos + 3 < args.len() {
+            modes::run_calc_mode(&args[pos + 1], &args[pos + 2], &args[pos + 3]);
+            return;
+        }
+        eprintln!("  {}", "Usage: pokefact --calc mewtwo-mega-x \"close combat\" charizard-gmax".red());
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--type") {
+        let t_args: Vec<String> = args[pos + 1..].iter().take_while(|a| !a.starts_with('-')).cloned().collect();
+        modes::run_type_sandbox(&t_args);
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--fetch") {
+        modes::run_fetch_mode(args.get(pos + 1).filter(|a| !a.starts_with('-')).cloned());
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--banner") {
+        modes::run_banner_mode(args.get(pos + 1).filter(|a| !a.starts_with('-')).cloned());
+        return;
+    }
     if bgm_present {
-        run_jukebox_mode(bgm_val.as_deref());
+        audio::run_jukebox_mode(bgm_val.as_deref());
         return;
     }
 
@@ -2675,16 +2687,16 @@ fn main() {
     pb.finish_and_clear();
 
     if do_animate {
-        play_animated_sprite(&data, do_infi, shiny_mode);
+        graphics::play_animated_sprite(&data, do_infi, shiny_mode);
     } else {
         let wild_shiny = !shiny_mode && is_random && rand_seed() % 25 == 0;
         display_pokemon_inner(&data, shiny_mode, wild_shiny, if show_all { 200 } else { 25 }, play_audio, hd_mode);
     }
 
     if do_export {
-        export_pokemon_card(&data, export_dest.as_deref());
+        graphics::export_pokemon_card(&data, export_dest.as_deref());
     }
     if do_catch {
-        catch_pokemon(&data);
+        modes::catch_pokemon(&data);
     }
 }
