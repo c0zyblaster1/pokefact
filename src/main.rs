@@ -46,6 +46,9 @@ impl Capitalize for str {
 }
 
 pub fn type_rgb(t: &str) -> Rgb {
+    if graphics::is_gb_palette() {
+        return (155, 188, 15);
+    }
     match t.to_lowercase().as_str() {
         "normal" => (180, 180, 155),
         "fire" => (255, 105, 50),
@@ -70,6 +73,12 @@ pub fn type_rgb(t: &str) -> Rgb {
 }
 
 pub fn theme_for_types(types: &[String]) -> Theme {
+    if graphics::is_gb_palette() {
+        return Theme {
+            primary: (155, 188, 15),
+            secondary: (139, 172, 15),
+        };
+    }
     let p = types.first().map(|t| type_rgb(t)).unwrap_or((110, 220, 255));
     let s = types.get(1).map(|t| type_rgb(t)).unwrap_or((
         p.0.saturating_add(45),
@@ -303,8 +312,6 @@ pub fn normalize_form_query(raw: &str) -> String {
         _ => {}
     }
 
-    // Universal Mega parser: handles "mega mewtwo x", "mega-x-mewtwo", "mewtwo mega x",
-    // "mewtwo x mega", "megax mewtwo", "charizard-megay", "mega gengar", etc.
     let has_mega = parts.iter().any(|&p| matches!(p, "mega" | "megax" | "megay"));
     if has_mega {
         let mut xy: Option<&str> = None;
@@ -327,7 +334,6 @@ pub fn normalize_form_query(raw: &str) -> String {
         }
     }
 
-    // Universal Regional / Special Form modifier (prefix OR suffix)
     let modifiers: &[(&[&str], &str)] = &[
         (&["gmax", "gigantamax"], "gmax"),
         (&["alola", "alolan"], "alola"),
@@ -848,25 +854,41 @@ pub fn detect_archetype(stats: &[(String, i32)]) -> &'static str {
 pub fn hp_bar(curr: i32, max_hp: i32, width: usize) -> String {
     let pct = (curr.max(0) as f32 / max_hp.max(1) as f32).clamp(0.0, 1.0);
     let filled = (pct * width as f32).round() as usize;
-    let (r, g, b) = if pct > 0.5 { (85, 235, 115) } else if pct > 0.25 { (255, 210, 65) } else { (255, 75, 75) };
+    let (fg, bg): (Rgb, Rgb) = if graphics::is_gb_palette() {
+        let f = if pct > 0.5 { (155, 188, 15) } else if pct > 0.25 { (139, 172, 15) } else { (48, 98, 48) };
+        (f, (15, 56, 15))
+    } else {
+        let f = if pct > 0.5 { (85, 235, 115) } else if pct > 0.25 { (255, 210, 65) } else { (255, 75, 75) };
+        (f, (55, 55, 65))
+    };
     format!(
         "[{}{}]",
-        "█".repeat(filled).truecolor(r, g, b),
-        "░".repeat(width - filled).truecolor(55, 55, 65)
+        "█".repeat(filled).truecolor(fg.0, fg.1, fg.2),
+        "░".repeat(width - filled).truecolor(bg.0, bg.1, bg.2)
     )
 }
 
 fn stat_bar_colored(val: i32, bar_len: usize) -> String {
     let filled = ((val as f32 / 255.0) * bar_len as f32).round().min(bar_len as f32) as usize;
-    let (r, g, b) = if val >= 120 { (80, 240, 255) } else if val >= 95 { (90, 235, 115) } else if val >= 65 { (255, 210, 75) } else { (255, 95, 95) };
+    let (fg, bg): (Rgb, Rgb) = if graphics::is_gb_palette() {
+        let f = if val >= 100 { (155, 188, 15) } else if val >= 65 { (139, 172, 15) } else { (48, 98, 48) };
+        (f, (15, 56, 15))
+    } else {
+        let f = if val >= 120 { (80, 240, 255) } else if val >= 95 { (90, 235, 115) } else if val >= 65 { (255, 210, 75) } else { (255, 95, 95) };
+        (f, (65, 65, 75))
+    };
     format!(
         "{}{}",
-        "█".repeat(filled).truecolor(r, g, b),
-        "░".repeat(bar_len - filled).truecolor(65, 65, 75)
+        "█".repeat(filled).truecolor(fg.0, fg.1, fg.2),
+        "░".repeat(bar_len - filled).truecolor(bg.0, bg.1, bg.2)
     )
 }
 
 fn stat_tier_tag(val: i32) -> (&'static str, Rgb) {
+    if graphics::is_gb_palette() {
+        let tag = if val >= 130 { "[MYTHIC]" } else if val >= 100 { "[ELITE]" } else if val >= 75 { "[SOLID]" } else if val >= 50 { "[AVG]" } else { "[LOW]" };
+        return (tag, (139, 172, 15));
+    }
     if val >= 130 { ("[MYTHIC]", (80, 240, 255)) }
     else if val >= 100 { ("[ELITE]", (90, 235, 115)) }
     else if val >= 75 { ("[SOLID]", (255, 210, 75)) }
@@ -1759,7 +1781,7 @@ pub fn fetch_pokemon(query: &str, force_refresh: bool) -> Option<Value> {
 }
 
 fn push_box_line(out: &mut Vec<String>, margin: &str, content: &str, theme: Theme) {
-    let b = "│".truecolor(theme.primary.0, theme.primary.1, theme.primary.2);
+    let b = "║".truecolor(theme.primary.0, theme.primary.1, theme.primary.2);
     out.push(format!("{}{} {} {}", margin, b, content, b));
 }
 
@@ -1774,11 +1796,16 @@ fn push_wrapped_box_row(
     theme: Theme,
 ) {
     let val_w = content_w.saturating_sub(11);
+    let (lr, vr) = if graphics::is_gb_palette() {
+        ((155, 188, 15), (139, 172, 15))
+    } else {
+        (l_rgb, v_rgb)
+    };
     for (idx, line) in wrap_text(value, val_w).iter().enumerate() {
         let l = pad_right(if idx == 0 { label } else { "" }, 11)
-            .truecolor(l_rgb.0, l_rgb.1, l_rgb.2)
+            .truecolor(lr.0, lr.1, lr.2)
             .bold();
-        let v = pad_right(line, val_w).truecolor(v_rgb.0, v_rgb.1, v_rgb.2);
+        let v = pad_right(line, val_w).truecolor(vr.0, vr.1, vr.2);
         push_box_line(out, margin, &format!("{}{}", l, v), theme);
     }
 }
@@ -1794,37 +1821,44 @@ fn push_move_block(
     if moves.is_empty() {
         return;
     }
+    let ac = if graphics::is_gb_palette() { (155, 188, 15) } else { accent };
+    let body_c: Rgb = if graphics::is_gb_palette() { (139, 172, 15) } else { (215, 220, 230) };
     out.push(String::new());
     out.push(format!(
         "{}{}",
         margin,
-        format!("{} ({})", title, moves.len())
-            .truecolor(accent.0, accent.1, accent.2)
+        format!("▸ {} ({})", title, moves.len())
+            .truecolor(ac.0, ac.1, ac.2)
             .bold()
     ));
     for line in wrap_text(&moves.join(", "), box_w) {
-        out.push(format!("{}{}", margin, line.truecolor(215, 220, 230)));
+        out.push(format!("{}{}", margin, line.truecolor(body_c.0, body_c.1, body_c.2)));
     }
 }
 
+/// Renders retro 1:1 square-pixel sprite art using the zero-gridline seamless pixel renderer
+/// (`1 col = 1 pixel wide`, `1 row = 2 pixels tall`). Keeps native 1:1 Nintendo sprite pixels
+/// intact whenever they fit instead of muddying them with fractional scaling.
 fn render_dynamic_image(
     img: &image::DynamicImage,
     max_cols: u32,
     max_rows: u32,
-    max_upscale: f32,
+    max_upscale: u32,
 ) -> (usize, Vec<String>) {
     let (cw, ch) = img.dimensions();
-    let max_sq_w = max_cols.max(8) as f32;
-    let max_sq_h = (max_rows.max(4) * 2) as f32;
-    let sc = (max_sq_w / cw.max(1) as f32)
-        .min(max_sq_h / ch.max(1) as f32)
-        .min(max_upscale);
-    let out_cols = ((cw as f32 * sc).round() as u32).clamp(4, max_cols.max(4));
-    let out_rows = (((ch as f32 * sc) / 2.0).round() as u32).clamp(2, max_rows.max(2));
-    let px_w = out_cols * 2;
-    let px_h = out_rows * 2;
-    let resized = graphics::resize_pixel_crisp(img, px_w, px_h);
-    graphics::render_image_quadrant(&resized, false)
+    let max_w = max_cols.max(8);
+    let max_h = (max_rows.max(4)) * 2;
+    let (tw, th) = if cw <= max_w && ch <= max_h {
+        let k = (max_w / cw.max(1)).min(max_h / ch.max(1)).max(1).min(max_upscale.max(1));
+        (cw * k, (((ch * k) + 1) / 2) * 2)
+    } else {
+        let sc = (max_w as f32 / cw.max(1) as f32).min(max_h as f32 / ch.max(1) as f32);
+        let w = ((cw as f32 * sc).round() as u32).clamp(6, max_w);
+        let raw_h = ((ch as f32 * sc).round() as u32).clamp(6, max_h);
+        (w, (((raw_h + 1) / 2) * 2).clamp(6, max_h))
+    };
+    let resized = graphics::resize_pixel_crisp(img, tw, th);
+    graphics::render_image_seamless(&resized, false)
 }
 
 fn build_sprite_grid_lines(
@@ -1842,16 +1876,18 @@ fn build_sprite_grid_lines(
     let eff_cols = cols.clamp(1, sprites.len());
     let max_sprite_w = sprites
         .iter()
-        .map(|(l, w, _)| (*w).max(display_width(l)))
+        .map(|(l, w, _)| (*w).max(display_width(l) + 4))
         .max()
         .unwrap_or(28);
-    let cell_w = ((box_total.saturating_sub(gap * eff_cols.saturating_sub(1))) / eff_cols).max(max_sprite_w);
+    let cell_w = ((box_total.saturating_sub(gap * eff_cols.saturating_sub(1))) / eff_cols)
+        .max(max_sprite_w)
+        .min(tw);
 
     if eff_cols == 1 {
         for (i, (label, sw, lines)) in sprites.iter().enumerate() {
             let c = if i % 2 == 0 { theme.primary } else { theme.secondary };
-            out.push(center_str(label, tw).truecolor(c.0, c.1, c.2).bold().to_string());
-            out.push(String::new());
+            let tag = format!("▸ {} ◂", label);
+            out.push(center_str(&tag, tw).truecolor(c.0, c.1, c.2).bold().to_string());
             let left_p = " ".repeat(tw.saturating_sub(*sw) / 2);
             for line in lines {
                 out.push(format!("{}{}", left_p, line));
@@ -1867,7 +1903,8 @@ fn build_sprite_grid_lines(
         let mut lbl_row = margin.clone();
         for (i, (label, _, _)) in chunk.iter().enumerate() {
             let c = if i % 2 == 0 { theme.primary } else { theme.secondary };
-            lbl_row.push_str(&center_str(label, cell_w).truecolor(c.0, c.1, c.2).bold().to_string());
+            let tag = format!("▸ {} ◂", label);
+            lbl_row.push_str(&center_str(&tag, cell_w).truecolor(c.0, c.1, c.2).bold().to_string());
             if i + 1 < chunk.len() {
                 lbl_row.push_str(&" ".repeat(gap));
             }
@@ -1947,7 +1984,9 @@ fn display_pokemon_inner(
         .filter_map(|s| Some((s[0].as_str()?.to_string(), s[1].as_i64()? as i32)))
         .collect();
     let gold_theme = shiny_only || wild_shiny;
-    let theme = if gold_theme {
+    let theme = if graphics::is_gb_palette() {
+        Theme { primary: (155, 188, 15), secondary: (139, 172, 15) }
+    } else if gold_theme {
         Theme { primary: (255, 215, 70), secondary: (255, 120, 220) }
     } else {
         theme_for_types(&types)
@@ -1963,10 +2002,10 @@ fn display_pokemon_inner(
 
     let cat_tag = data["category_tag"].as_str().unwrap_or("");
     let cat_badge = if cat_tag.is_empty() { String::new() } else { format!(" [{}]", cat_tag.to_uppercase()) };
-    let audio_tag = if play_audio { " [AUDIO]" } else { "" };
-    let hd_tag = if hd_mode { " [HD]" } else { "" };
+    let audio_tag = if play_audio { " [SFX]" } else { "" };
+    let hd_tag = if hd_mode { " [HD]" } else if graphics::is_gb_palette() { " [GB]" } else { "" };
     let full_title = format!(
-        " #{:04} {} - {} [{}]{}{}{} ",
+        " No.{:04} {} - {} [{}]{}{}{} ",
         id,
         name,
         data["genus"].as_str().unwrap_or(""),
@@ -1976,7 +2015,7 @@ fn display_pokemon_inner(
         audio_tag
     );
     let short_title = format!(
-        " #{:04} {} [{}]{}{}{} ",
+        " No.{:04} {} [{}]{}{}{} ",
         id,
         name,
         data["generation"].as_str().unwrap_or(""),
@@ -1995,7 +2034,7 @@ fn display_pokemon_inner(
     let banner = format!(
         "{}{}",
         margin,
-        format!("{}{}{}", "━".repeat(rem / 2), title_str, "━".repeat(rem - rem / 2))
+        format!("{}{}{}", "═".repeat(rem / 2), title_str, "═".repeat(rem - rem / 2))
             .truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
             .bold()
     );
@@ -2005,7 +2044,7 @@ fn display_pokemon_inner(
     card_lines.push(format!(
         "{}{}",
         margin,
-        format!("╭{}╮", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
+        format!("╔{}╗", "═".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
     ));
     push_wrapped_box_row(&mut card_lines, &margin, "TYPE", &types.join(" / "), theme.primary, theme.secondary, content_w, theme);
     push_wrapped_box_row(&mut card_lines, &margin, "ROLE", detect_archetype(&stats), theme.primary, theme.primary, content_w, theme);
@@ -2069,7 +2108,7 @@ fn display_pokemon_inner(
     card_lines.push(format!(
         "{}{}",
         margin,
-        format!("├{}┤", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
+        format!("╠{}╣", "═".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
     ));
     if !x4.is_empty() { push_wrapped_box_row(&mut card_lines, &margin, "4x WEAK", &x4.join(", "), (255, 70, 70), (255, 110, 110), content_w, theme); }
     if !x2.is_empty() { push_wrapped_box_row(&mut card_lines, &margin, "2x WEAK", &x2.join(", "), (255, 145, 80), (255, 180, 120), content_w, theme); }
@@ -2085,10 +2124,11 @@ fn display_pokemon_inner(
     card_lines.push(format!(
         "{}{}",
         margin,
-        format!("├{}┤", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
+        format!("╠{}╣", "═".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
     ));
     let show_tag = content_w >= 34;
     let bar_w = if show_tag { content_w.saturating_sub(23) } else { content_w.saturating_sub(14) };
+    let val_rgb: Rgb = if graphics::is_gb_palette() { (155, 188, 15) } else { (255, 230, 120) };
     let mut bst = 0;
     for (s_name, val) in &stats {
         bst += *val;
@@ -2097,7 +2137,7 @@ fn display_pokemon_inner(
             format!(
                 "{} {} {} {}",
                 pad_right(s_name, 9).truecolor(theme.primary.0, theme.primary.1, theme.primary.2),
-                format!("{:>3}", val).truecolor(255, 230, 120).bold(),
+                format!("{:>3}", val).truecolor(val_rgb.0, val_rgb.1, val_rgb.2).bold(),
                 stat_bar_colored(*val, bar_w),
                 pad_right(tag_str, 8).truecolor(tag_rgb.0, tag_rgb.1, tag_rgb.2)
             )
@@ -2105,17 +2145,18 @@ fn display_pokemon_inner(
             format!(
                 "{} {} {}",
                 pad_right(s_name, 9).truecolor(theme.primary.0, theme.primary.1, theme.primary.2),
-                format!("{:>3}", val).truecolor(255, 230, 120).bold(),
+                format!("{:>3}", val).truecolor(val_rgb.0, val_rgb.1, val_rgb.2).bold(),
                 stat_bar_colored(*val, bar_w)
             )
         };
         push_box_line(&mut card_lines, &margin, &row, theme);
     }
+    let bst_c: Rgb = if graphics::is_gb_palette() { (155, 188, 15) } else { (255, 255, 255) };
     push_box_line(
         &mut card_lines,
         &margin,
         &pad_right(&format!("BASE STAT TOTAL (BST): {}", bst), content_w)
-            .truecolor(255, 255, 255)
+            .truecolor(bst_c.0, bst_c.1, bst_c.2)
             .bold()
             .to_string(),
         theme,
@@ -2123,7 +2164,7 @@ fn display_pokemon_inner(
     card_lines.push(format!(
         "{}{}",
         margin,
-        format!("╰{}╯", "─".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
+        format!("╚{}╝", "═".repeat(box_inner)).truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
     ));
 
     let mut details_lines: Vec<String> = Vec::new();
@@ -2131,9 +2172,9 @@ fn display_pokemon_inner(
         if !moves.is_empty() {
             let vg_lbl = data["learnset_vg"].as_str().unwrap_or("");
             let hdr = if vg_lbl.is_empty() {
-                format!("NATURAL LEVEL-UP ATTACKS ({})", moves.len())
+                format!("▸ NATURAL LEVEL-UP ATTACKS ({})", moves.len())
             } else {
-                format!("NATURAL LEVEL-UP ATTACKS ({} — {})", moves.len(), vg_lbl)
+                format!("▸ NATURAL LEVEL-UP ATTACKS ({} — {})", moves.len(), vg_lbl)
             };
             details_lines.push(String::new());
             details_lines.push(format!(
@@ -2142,6 +2183,7 @@ fn display_pokemon_inner(
                 hdr.truecolor(theme.primary.0, theme.primary.1, theme.primary.2).bold()
             ));
             let cols = (box_inner / 24).clamp(1, 6);
+            let mv_c: Rgb = if graphics::is_gb_palette() { (139, 172, 15) } else { (220, 225, 235) };
             for chunk in moves.chunks(cols) {
                 let mut row_s = margin.clone();
                 for (i, m) in chunk.iter().enumerate() {
@@ -2152,7 +2194,7 @@ fn display_pokemon_inner(
                         row_s.push_str(" │ ");
                     }
                 }
-                details_lines.push(row_s.truecolor(220, 225, 235).to_string());
+                details_lines.push(row_s.truecolor(mv_c.0, mv_c.1, mv_c.2).to_string());
             }
         }
     }
@@ -2174,15 +2216,16 @@ fn display_pokemon_inner(
     let sp_low = data["species"].as_str().unwrap_or(name).to_lowercase();
     let theories = fan_theories(&sp_low);
     if !theories.is_empty() {
+        let tc: Rgb = if graphics::is_gb_palette() { (155, 188, 15) } else { (255, 110, 175) };
         details_lines.push(String::new());
-        details_lines.push(format!("{}{}", margin, "FAN THEORIES & LORE".truecolor(255, 110, 175).bold()));
+        details_lines.push(format!("{}{}", margin, "▸ FAN THEORIES & LORE".truecolor(tc.0, tc.1, tc.2).bold()));
         for (i, th) in theories.iter().enumerate() {
             for (wi, wl) in wrap_text(th, box_inner.saturating_sub(4)).iter().enumerate() {
                 if wi == 0 {
                     details_lines.push(format!(
                         "{}{}. {}",
                         margin,
-                        (i + 1).to_string().truecolor(255, 110, 175).bold(),
+                        (i + 1).to_string().truecolor(tc.0, tc.1, tc.2).bold(),
                         wl.italic()
                     ));
                 } else {
@@ -2199,7 +2242,7 @@ fn display_pokemon_inner(
         details_lines.push(format!(
             "{}{}",
             margin,
-            format!("OFFICIAL POKEDEX ENTRIES ({})", dex_entries.len().min(max_facts))
+            format!("▸ OFFICIAL POKEDEX ENTRIES ({})", dex_entries.len().min(max_facts))
                 .truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
                 .bold()
         ));
@@ -2223,7 +2266,7 @@ fn display_pokemon_inner(
         details_lines.push(format!(
             "{}{}",
             margin,
-            format!("BIOLOGY, ORIGIN & TRIVIA ({})", bulba_lore.len().min(max_facts))
+            format!("▸ BIOLOGY, ORIGIN & TRIVIA ({})", bulba_lore.len().min(max_facts))
                 .truecolor(theme.primary.0, theme.primary.1, theme.primary.2)
                 .bold()
         ));
@@ -2312,30 +2355,30 @@ fn display_pokemon_inner(
             }
         }
 
+        // Single-column full-width native 1:1 sprites on mobile (tw < 96) so Nintendo pixel art
+        // keeps every eye, claw, wing, and outline intact instead of squishing into tiny thumbnails.
         let n = jobs.len().max(1);
-        let cols: usize = if tw < 64 || n == 1 {
+        let cols: usize = if tw < 96 || n == 1 {
             1
-        } else if n == 2 {
+        } else if tw < 156 || n == 2 {
             2
-        } else if n == 3 {
-            if tw >= 104 { 3 } else { 2 }
-        } else if tw >= 156 {
-            4
-        } else if tw >= 104 {
-            3
         } else {
-            2
+            3
         };
         let gap: usize = if tw >= 120 { 6 } else { 4 };
-        let max_tile_cols: u32 = ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols)
-            .clamp(22, if cols == 1 { 56 } else if cols == 2 { 48 } else if cols == 3 { 40 } else { 34 })
-            as u32;
-        let max_rows: u32 = if th >= 52 { 24 }
-            else if th >= 42 { 21 }
-            else if th >= 32 { 18 }
-            else if th >= 24 { 15 }
-            else { 12 };
-        let max_upscale: f32 = if tw >= 140 && th >= 34 { 1.5 } else { 1.0 };
+        let max_tile_cols: u32 = if cols == 1 {
+            tw.saturating_sub(2).clamp(32, 76) as u32
+        } else {
+            ((box_total.saturating_sub(gap * cols.saturating_sub(1))) / cols).clamp(44, 76) as u32
+        };
+        let max_rows: u32 = if cols == 1 {
+            38
+        } else if th >= 42 {
+            36
+        } else {
+            30
+        };
+        let max_upscale: u32 = if cols == 1 && tw >= 120 { 2 } else { 1 };
 
         let mut sprites: Vec<(String, usize, Vec<String>)> = Vec::new();
         for chunk in jobs.chunks(8) {
@@ -2380,14 +2423,14 @@ pub fn rand_seed() -> u32 {
 }
 
 fn print_help() {
-    println!("\n  {}", "POKEFACT PRO — TERMINAL POKEDEX, ESPORTS SIMULATOR & ONLINE PVP".bright_cyan().bold());
+    println!("\n  {}", "POKEFACT PRO — RETRO NINTENDO POKEDEX, ESPORTS SIMULATOR & ONLINE PVP".bright_cyan().bold());
     println!("  {}\n", "Natural forms: \"mega mewtwo x\", mega-x-mewtwo, charizard-gmax, alolan-raichu".dimmed());
     println!("  {}", "1. POKEDEX LOOKUPS, SHOWCASE & FORM ANIMATIONS".yellow().bold());
     println!("    pokefact                            Random Pokemon (1/25 Shiny chance)");
     println!("    pokefact <name/form> | -p <form>    Lookup any Pokemon or Mega/Gmax/Regional form");
     println!("    pokefact -i <id>                    Lookup by National Dex # (1-1025)");
     println!("    pokefact --showcase [form]          Wallpaper & Lore desk showcase ([F] Forms, [S] Shiny, [H] HD)");
-    println!("    Flags: -hd/--hd  -a (cry)  --animate (10s)  --infi (loop)  --shiny/-s  --all  --export  -r");
+    println!("    Flags: --gb (1989 Game Boy mode)  -hd/--hd  -a (cry)  --animate  --infi  --shiny/-s  --all  --export  -r");
     println!("\n  {}", "2. BATTLES, 3v3, TOWER, CHAMPIONS & WORLDWIDE PVP".yellow().bold());
     println!("    pokefact --battle [p1|--team|--box] [p2]     Playable RPG / Squad battle (Species Clause)");
     println!("    pokefact --3v3 [m1,m2,m3|--team] [e1,e2,e3]  Custom 3v3 tactical battle");
@@ -2442,6 +2485,11 @@ fn main() {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return;
+    }
+
+    let gb_mode = args.iter().any(|a| a == "--gb" || a == "--gameboy");
+    if gb_mode {
+        graphics::set_gb_palette(true);
     }
 
     let play_audio = args.iter().any(|a| a == "-a" || a == "--audio");
@@ -2506,7 +2554,6 @@ fn main() {
         return;
     }
 
-    // Battle, Tower, Champion & Online PvP modes FIRST so `--team` / `--box` work as squad args
     if let Some(pos) = args.iter().position(|a| a == "--host") {
         let rest = collect_mode_args(&args, pos + 1, bgm_consumed_idx);
         let tspec = if rest.is_empty() { None } else if rest.len() == 1 { Some(rest[0].to_string()) } else { Some(rest.join(",")) };
@@ -2584,7 +2631,6 @@ fn main() {
         return;
     }
 
-    // Standalone RPG & Utility modes
     if let Some(pos) = args.iter().position(|a| a == "--team") {
         let sub = args.get(pos + 1).filter(|s| !s.starts_with('-')).map(|s| s.as_str());
         modes::run_team_mode(sub);
