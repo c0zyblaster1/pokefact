@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Cursor, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,10 +16,57 @@ use serde_json::Value;
 
 use crate::{center_str, fetch_bytes, showdown_slug, term_width, theme_for_types, Rgb, Theme};
 
-const QUAD_CHARS: [char; 16] = [
-    ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛',
-    '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
+static GB_PALETTE_MODE: AtomicBool = AtomicBool::new(false);
+
+const GB_SHADES: [[u8; 3]; 4] = [
+    [15, 56, 15],
+    [48, 98, 48],
+    [139, 172, 15],
+    [155, 188, 15],
 ];
+
+#[allow(dead_code)]
+pub fn set_gb_palette(enabled: bool) {
+    GB_PALETTE_MODE.store(enabled, Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+pub fn is_gb_palette() -> bool {
+    GB_PALETTE_MODE.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn map_retro_rgb(rgb: [u8; 3]) -> [u8; 3] {
+    if !is_gb_palette() {
+        return rgb;
+    }
+    let lum = (299 * rgb[0] as u32 + 587 * rgb[1] as u32 + 114 * rgb[2] as u32) / 1000;
+    if lum < 64 {
+        GB_SHADES[0]
+    } else if lum < 128 {
+        GB_SHADES[1]
+    } else if lum < 192 {
+        GB_SHADES[2]
+    } else {
+        GB_SHADES[3]
+    }
+}
+
+fn apply_gb_filter_rgba(img: &RgbaImage) -> RgbaImage {
+    if !is_gb_palette() {
+        return img.clone();
+    }
+    let mut out = img.clone();
+    for p in out.pixels_mut() {
+        if p[3] >= 40 {
+            let m = map_retro_rgb([p[0], p[1], p[2]]);
+            p[0] = m[0];
+            p[1] = m[1];
+            p[2] = m[2];
+        }
+    }
+    out
+}
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,7 +131,7 @@ pub fn detect_terminal_gfx() -> Option<(bool, bool)> {
         match pref.trim().to_lowercase().as_str() {
             "kitty" => return Some((true, false)),
             "sixel" => return Some((false, true)),
-            "text" | "quad" | "halfblock" | "none" | "off" => return None,
+            "text" | "pixel" | "halfblock" | "none" | "off" => return None,
             _ => {}
         }
     }
@@ -112,9 +160,9 @@ pub fn detect_terminal_gfx() -> Option<(bool, bool)> {
 #[allow(dead_code)]
 pub fn standardized_size_factor(height_m: f32) -> f32 {
     if height_m < 0.70 {
-        0.82
+        0.84
     } else if height_m < 1.75 {
-        0.92
+        0.93
     } else if height_m < 3.60 {
         1.00
     } else {
@@ -128,22 +176,43 @@ pub fn fit_visual_box(src_w: u32, src_h: u32, max_w: u32, max_h: u32, height_m: 
     let sh = src_h.max(1) as f32;
     let mw = max_w.max(4) as f32;
     let mh = max_h.max(4) as f32;
-    let norm = (standardized_size_factor(height_m) / 1.08).clamp(0.74, 1.0);
+    let norm = (standardized_size_factor(height_m) / 1.08).clamp(0.76, 1.0);
     let aspect = (sw / sh).clamp(0.45, 2.30);
-    let target_area = mw * mh * 0.74 * norm * norm;
+    let target_area = mw * mh * 0.78 * norm * norm;
     let area_h = (target_area / aspect).sqrt();
     let area_w = area_h * aspect;
     let fit_sc = (mw / sw).min(mh / sh);
     let area_sc = (area_w / sw).min(area_h / sh);
-    let sc = fit_sc.min(area_sc).max((fit_sc * 0.64).min(fit_sc));
+    let sc = fit_sc.min(area_sc).max((fit_sc * 0.70).min(fit_sc));
     let fw = (sw * sc).round().clamp(4.0, mw) as u32;
     let fh = (sh * sc).round().clamp(4.0, mh) as u32;
     (fw, fh)
 }
 
-/// Computes exact aspect-ratio-locked `(px_w, px_h)` subpixel dimensions for 2x2 Quadrant rendering.
-/// Because monospace cells are ~1 wide by 2 tall, `out_cols` wide x `out_rows` tall has physical
-/// proportions `out_cols : (out_rows * 2)`, so `px_w = out_cols * 2` and `px_h = out_rows * 2`.
+/// Computes exact 1:1 square-pixel `(px_w, px_h)` dimensions for seamless half-block rendering
+/// (`1 col = 1 pixel wide`, `1 row = 2 pixels tall`). Preserves native 1:1 pixel art whenever
+/// the sprite fits cleanly, eliminating blur and distortion on Termux and desktop terminals.
+#[allow(dead_code)]
+pub fn fit_pixel_box(
+    src_w: u32,
+    src_h: u32,
+    max_cols: usize,
+    max_rows: usize,
+    height_m: f32,
+) -> (u32, u32) {
+    let max_px_w = max_cols.max(6) as u32;
+    let max_px_h = (max_rows.max(3) * 2) as u32;
+    let (mut fw, mut fh) = fit_visual_box(src_w, src_h, max_px_w, max_px_h, height_m);
+    // Keep crisp native 1:1 sprite pixels if the sprite already fits well without giant upscaling
+    if src_w <= max_px_w && src_h <= max_px_h && fw > src_w && fw < src_w * 2 {
+        fw = src_w;
+        fh = src_h;
+    }
+    fw = fw.clamp(4, max_px_w);
+    fh = (((fh + 1) / 2) * 2).clamp(4, max_px_h);
+    (fw, fh)
+}
+
 #[allow(dead_code)]
 pub fn fit_quadrant_box(
     src_w: u32,
@@ -152,12 +221,7 @@ pub fn fit_quadrant_box(
     max_rows: usize,
     height_m: f32,
 ) -> (u32, u32) {
-    let mc = max_cols.max(4) as u32;
-    let mr = max_rows.max(3) as u32;
-    let (sq_w, sq_h) = fit_visual_box(src_w, src_h, mc, mr * 2, height_m);
-    let out_cols = sq_w.clamp(2, mc);
-    let out_rows = ((sq_h + 1) / 2).clamp(2, mr);
-    (out_cols * 2, out_rows * 2)
+    fit_pixel_box(src_w, src_h, max_cols, max_rows, height_m)
 }
 
 #[allow(dead_code)]
@@ -303,11 +367,11 @@ fn palette_snapped_resample(src: &RgbaImage, tw: u32, th: u32) -> RgbaImage {
                 }
             }
 
-            if opaque.is_empty() || opaque.len() as u32 * 100 < total * 36 {
+            if opaque.is_empty() || opaque.len() as u32 * 100 < total * 34 {
                 out.put_pixel(dx, dy, Rgba([0, 0, 0, 0]));
                 continue;
             }
-            if dark_cnt * 100 >= opaque.len() as u32 * 42 {
+            if dark_cnt * 100 >= opaque.len() as u32 * 40 {
                 let d = darkest.0;
                 out.put_pixel(dx, dy, Rgba([d[0], d[1], d[2], 255]));
                 continue;
@@ -368,7 +432,7 @@ fn pixelize_artwork_to_sprite(img: &DynamicImage, base_max: u32) -> RgbaImage {
 }
 
 pub fn scale_pixel_art_for_gfx(img: &DynamicImage, max_w: u32, max_h: u32) -> RgbaImage {
-    let sprite = pixelize_artwork_to_sprite(img, 96);
+    let sprite = apply_gb_filter_rgba(&pixelize_artwork_to_sprite(img, 96));
     let (sw, sh) = sprite.dimensions();
     if sw == 0 || sh == 0 {
         return sprite;
@@ -399,140 +463,132 @@ pub fn resize_hq(img: &DynamicImage, target_w: u32, target_h: u32) -> DynamicIma
     resize_pixel_crisp(img, target_w, target_h)
 }
 
-#[allow(dead_code)]
-pub fn render_image_quadrant(img: &DynamicImage, silhouette: bool) -> (usize, Vec<String>) {
-    let (fw, fh) = img.dimensions();
-    let cols = ((fw + 1) / 2) as usize;
-    let mut rows = Vec::with_capacity(((fh + 1) / 2) as usize);
-
-    for y in (0..fh).step_by(2) {
-        let mut line = String::with_capacity(cols * 18);
-        for x in (0..fw).step_by(2) {
-            let p0 = img.get_pixel(x, y);
-            let p1 = if x + 1 < fw { img.get_pixel(x + 1, y) } else { Rgba([0, 0, 0, 0]) };
-            let p2 = if y + 1 < fh { img.get_pixel(x, y + 1) } else { Rgba([0, 0, 0, 0]) };
-            let p3 = if x + 1 < fw && y + 1 < fh { img.get_pixel(x + 1, y + 1) } else { Rgba([0, 0, 0, 0]) };
-            let pix = [p0, p1, p2, p3];
-
-            let mut op_mask = 0usize;
-            let (mut rs, mut gs, mut bs, mut op_cnt) = (0u32, 0u32, 0u32, 0u32);
-            for (i, p) in pix.iter().enumerate() {
-                if p[3] >= 45 {
-                    op_mask |= 1 << i;
-                    rs += p[0] as u32;
-                    gs += p[1] as u32;
-                    bs += p[2] as u32;
-                    op_cnt += 1;
-                }
-            }
-
-            if op_cnt == 0 {
-                line.push(' ');
-                continue;
-            }
-            if silhouette {
-                line.push_str(&format!("\x1b[38;2;45;52;70m{}\x1b[0m", QUAD_CHARS[op_mask]));
-                continue;
-            }
-            if op_cnt < 4 {
-                let (r, g, b) = ((rs / op_cnt) as u8, (gs / op_cnt) as u8, (bs / op_cnt) as u8);
-                line.push_str(&format!("\x1b[38;2;{};{};{}m{}\x1b[0m", r, g, b, QUAD_CHARS[op_mask]));
-                continue;
-            }
-
-            let mut max_spread = 0i32;
-            for i in 0..4 {
-                for j in (i + 1)..4 {
-                    let dr = pix[i][0] as i32 - pix[j][0] as i32;
-                    let dg = pix[i][1] as i32 - pix[j][1] as i32;
-                    let db = pix[i][2] as i32 - pix[j][2] as i32;
-                    let d = 2 * dr * dr + 4 * dg * dg + 3 * db * db;
-                    if d > max_spread {
-                        max_spread = d;
-                    }
-                }
-            }
-            if max_spread < 260 {
-                line.push_str(&format!(
-                    "\x1b[38;2;{};{};{}m█\x1b[0m",
-                    (rs / 4) as u8,
-                    (gs / 4) as u8,
-                    (bs / 4) as u8
-                ));
-                continue;
-            }
-
-            let (mut best_mask, mut best_err) = (3usize, i64::MAX);
-            let (mut best_fg, mut best_bg) = ([0u8; 3], [0u8; 3]);
-            for mask in 1..=7usize {
-                let (mut fr, mut fg, mut fb, mut fc) = (0u32, 0u32, 0u32, 0u32);
-                let (mut br, mut bg, mut bb, mut bc) = (0u32, 0u32, 0u32, 0u32);
-                for (i, p) in pix.iter().enumerate() {
-                    if (mask & (1 << i)) != 0 {
-                        fr += p[0] as u32;
-                        fg += p[1] as u32;
-                        fb += p[2] as u32;
-                        fc += 1;
-                    } else {
-                        br += p[0] as u32;
-                        bg += p[1] as u32;
-                        bb += p[2] as u32;
-                        bc += 1;
-                    }
-                }
-                let f_avg = [(fr / fc) as i32, (fg / fc) as i32, (fb / fc) as i32];
-                let b_avg = [(br / bc) as i32, (bg / bc) as i32, (bb / bc) as i32];
-                let mut err = 0i64;
-                for (i, p) in pix.iter().enumerate() {
-                    let tgt = if (mask & (1 << i)) != 0 { f_avg } else { b_avg };
-                    let dr = p[0] as i64 - tgt[0] as i64;
-                    let dg = p[1] as i64 - tgt[1] as i64;
-                    let db = p[2] as i64 - tgt[2] as i64;
-                    err += 2 * dr * dr + 4 * dg * dg + 3 * db * db;
-                }
-                if err < best_err {
-                    best_err = err;
-                    best_mask = mask;
-                    best_fg = [f_avg[0] as u8, f_avg[1] as u8, f_avg[2] as u8];
-                    best_bg = [b_avg[0] as u8, b_avg[1] as u8, b_avg[2] as u8];
-                }
-            }
-            line.push_str(&format!(
-                "\x1b[38;2;{};{};{};48;2;{};{};{}m{}\x1b[0m",
-                best_fg[0], best_fg[1], best_fg[2],
-                best_bg[0], best_bg[1], best_bg[2],
-                QUAD_CHARS[best_mask]
-            ));
-        }
-        rows.push(line);
-    }
-    (cols, rows)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellStyle {
+    Reset,
+    Fg([u8; 3]),
+    Bg([u8; 3]),
+    FgBg([u8; 3], [u8; 3]),
 }
 
-#[allow(dead_code)]
-pub fn render_image_halfblock(img: &DynamicImage, silhouette: bool) -> (usize, Vec<String>) {
+#[inline]
+fn rgb_close(a: [u8; 3], b: [u8; 3]) -> bool {
+    let dr = a[0] as i32 - b[0] as i32;
+    let dg = a[1] as i32 - b[1] as i32;
+    let db = a[2] as i32 - b[2] as i32;
+    2 * dr * dr + 4 * dg * dg + 3 * db * db <= 160
+}
+
+#[inline]
+fn apply_cell_style(line: &mut String, cur: &mut CellStyle, next: CellStyle) {
+    if *cur == next {
+        return;
+    }
+    match next {
+        CellStyle::Reset => line.push_str("\x1b[0m"),
+        CellStyle::Fg([r, g, b]) => {
+            if matches!(*cur, CellStyle::Bg(_) | CellStyle::FgBg(_, _)) {
+                line.push_str(&format!("\x1b[0;38;2;{};{};{}m", r, g, b));
+            } else {
+                line.push_str(&format!("\x1b[38;2;{};{};{}m", r, g, b));
+            }
+        }
+        CellStyle::Bg([r, g, b]) => {
+            if matches!(*cur, CellStyle::Fg(_) | CellStyle::FgBg(_, _)) {
+                line.push_str(&format!("\x1b[0;48;2;{};{};{}m", r, g, b));
+            } else {
+                line.push_str(&format!("\x1b[48;2;{};{};{}m", r, g, b));
+            }
+        }
+        CellStyle::FgBg([tr, tg, tb], [br, bg, bb]) => {
+            line.push_str(&format!(
+                "\x1b[38;2;{};{};{};48;2;{};{};{}m",
+                tr, tg, tb, br, bg, bb
+            ));
+        }
+    }
+    *cur = next;
+}
+
+/// Zero-gridline seamless retro pixel renderer.
+/// Uses canvas-filled background spaces (`\x1b[48;2;r;g;bm `) whenever top & bottom pixels match
+/// so Termux & desktop terminals draw edge-to-edge solid pixels with ZERO font gridlines, and
+/// crisp `▀`/`▄` half-blocks on color boundaries for true 1:1 Game Boy / GBA pixel art.
+pub fn render_image_seamless(img: &DynamicImage, silhouette: bool) -> (usize, Vec<String>) {
     let (fw, fh) = img.dimensions();
+    let sil_col: [u8; 3] = if is_gb_palette() { GB_SHADES[0] } else { [45, 52, 70] };
     let mut rows = Vec::with_capacity(((fh + 1) / 2) as usize);
+
     for y in (0..fh).step_by(2) {
-        let mut line = String::new();
+        let mut line = String::with_capacity((fw as usize) * 14);
+        let mut style = CellStyle::Reset;
+
         for x in 0..fw {
             let top = img.get_pixel(x, y);
-            let bot = if y + 1 < fh { img.get_pixel(x, y + 1) } else { Rgba([0, 0, 0, 0]) };
-            let (tr, tg, tb) = if silhouette { (45, 52, 70) } else { (top[0], top[1], top[2]) };
-            let (br, bg, bb) = if silhouette { (45, 52, 70) } else { (bot[0], bot[1], bot[2]) };
-            match (top[3] >= 45, bot[3] >= 45) {
-                (false, false) => line.push(' '),
-                (true, false) => line.push_str(&format!("\x1b[38;2;{};{};{}m▀\x1b[0m", tr, tg, tb)),
-                (false, true) => line.push_str(&format!("\x1b[38;2;{};{};{}m▄\x1b[0m", br, bg, bb)),
-                (true, true) => line.push_str(&format!(
-                    "\x1b[38;2;{};{};{};48;2;{};{};{}m▀\x1b[0m",
-                    tr, tg, tb, br, bg, bb
-                )),
+            let bot = if y + 1 < fh {
+                img.get_pixel(x, y + 1)
+            } else {
+                Rgba([0, 0, 0, 0])
+            };
+            let t_op = top[3] >= 45;
+            let b_op = bot[3] >= 45;
+
+            let tc = if silhouette {
+                sil_col
+            } else {
+                map_retro_rgb([top[0], top[1], top[2]])
+            };
+            let bc = if silhouette {
+                sil_col
+            } else {
+                map_retro_rgb([bot[0], bot[1], bot[2]])
+            };
+
+            match (t_op, b_op) {
+                (false, false) => {
+                    apply_cell_style(&mut line, &mut style, CellStyle::Reset);
+                    line.push(' ');
+                }
+                (true, false) => {
+                    apply_cell_style(&mut line, &mut style, CellStyle::Fg(tc));
+                    line.push('▀');
+                }
+                (false, true) => {
+                    apply_cell_style(&mut line, &mut style, CellStyle::Fg(bc));
+                    line.push('▄');
+                }
+                (true, true) => {
+                    if rgb_close(tc, bc) {
+                        let avg = [
+                            ((tc[0] as u16 + bc[0] as u16) / 2) as u8,
+                            ((tc[1] as u16 + bc[1] as u16) / 2) as u8,
+                            ((tc[2] as u16 + bc[2] as u16) / 2) as u8,
+                        ];
+                        apply_cell_style(&mut line, &mut style, CellStyle::Bg(avg));
+                        line.push(' ');
+                    } else {
+                        apply_cell_style(&mut line, &mut style, CellStyle::FgBg(tc, bc));
+                        line.push('▀');
+                    }
+                }
             }
+        }
+        if style != CellStyle::Reset {
+            line.push_str("\x1b[0m");
         }
         rows.push(line);
     }
     (fw as usize, rows)
+}
+
+#[allow(dead_code)]
+pub fn render_image_quadrant(img: &DynamicImage, silhouette: bool) -> (usize, Vec<String>) {
+    render_image_seamless(img, silhouette)
+}
+
+#[allow(dead_code)]
+pub fn render_image_halfblock(img: &DynamicImage, silhouette: bool) -> (usize, Vec<String>) {
+    render_image_seamless(img, silhouette)
 }
 
 fn render_rgba_lines(img: &DynamicImage, max_cols: u32, silhouette: bool) -> (usize, Vec<String>) {
@@ -540,9 +596,9 @@ fn render_rgba_lines(img: &DynamicImage, max_cols: u32, silhouette: bool) -> (us
     let (cw, ch) = cropped.dimensions();
     let mc = max_cols.max(8) as usize;
     let mr = (mc / 2).max(6);
-    let (px_w, px_h) = fit_quadrant_box(cw, ch, mc, mr, 1.8);
+    let (px_w, px_h) = fit_pixel_box(cw, ch, mc, mr, 1.8);
     let final_img = resize_pixel_crisp(&cropped, px_w, px_h);
-    render_image_quadrant(&final_img, silhouette)
+    render_image_seamless(&final_img, silhouette)
 }
 
 pub fn render_sprite_lines(img_bytes: &[u8], max_width: u32, silhouette: bool) -> (usize, Vec<String>) {
@@ -927,8 +983,8 @@ pub fn fetch_animated_form_frames(
     shiny: bool,
     max_frames: usize,
 ) -> Vec<(DynamicImage, u64)> {
-    let prefer_2d = detect_terminal_gfx().is_none();
-    fetch_battle_frames_unified(data, back, shiny, max_frames, prefer_2d)
+    // Always prioritize crisp 2D Nintendo Gen 5 pixel sprites for authentic retro game feel
+    fetch_battle_frames_unified(data, back, shiny, max_frames, true)
 }
 
 pub fn vs_emblem(max_w: usize, max_h: usize) -> (usize, Vec<&'static str>) {
@@ -983,7 +1039,11 @@ pub fn print_sprite_grid(sprites: &[(String, usize, Vec<String>)], theme: Theme)
         .unwrap_or(32);
     let cell_w = max_sprite_w.min(tw.saturating_sub(4)).max(24);
     let gap = if tw >= 120 { 6 } else { 4 };
-    let cols = ((tw.saturating_sub(4)) / (cell_w + gap)).max(1);
+    let cols = if tw < 96 {
+        1
+    } else {
+        ((tw.saturating_sub(4)) / (cell_w + gap)).max(1)
+    };
 
     if cols == 1 {
         for (i, (label, sw, lines)) in sprites.iter().enumerate() {
@@ -1430,7 +1490,7 @@ pub fn bake_gfx_anim_frames(
         if iw <= 128 && ih <= 128 {
             scale_pixel_art_for_gfx(&frames[0].0, max_px_w, max_px_h)
         } else {
-            frames[0].0.resize(max_px_w, max_px_h, FilterType::Lanczos3).to_rgba8()
+            apply_gb_filter_rgba(&frames[0].0.resize(max_px_w, max_px_h, FilterType::Lanczos3).to_rgba8())
         }
     };
     let (rw, rh) = first_r.dimensions();
@@ -1459,7 +1519,7 @@ pub fn bake_gfx_anim_frames(
                         if iw <= 128 && ih <= 128 {
                             scale_pixel_art_for_gfx(im, max_px_w, max_px_h)
                         } else {
-                            im.resize(max_px_w, max_px_h, FilterType::Lanczos3).to_rgba8()
+                            apply_gb_filter_rgba(&im.resize(max_px_w, max_px_h, FilterType::Lanczos3).to_rgba8())
                         }
                     };
                     if resized.width() != rw || resized.height() != rh {
@@ -1598,16 +1658,16 @@ pub fn play_animated_sprite(data: &Value, infinite: bool, shiny: bool) {
     let build_for_size = |tw: usize, th: usize| -> (Vec<(Vec<String>, u64)>, String, usize, String) {
         let max_cols = tw.saturating_sub(4).clamp(16, 120);
         let max_rows = th.saturating_sub(4).clamp(8, 48);
-        let (px_w, px_h) = fit_quadrant_box(crop_w, crop_h, max_cols, max_rows, height_m);
+        let (px_w, px_h) = fit_pixel_box(crop_w, crop_h, max_cols, max_rows, height_m);
         let rendered: Vec<(Vec<String>, u64)> = cropped_frames
             .iter()
             .map(|(img, d)| {
-                let (_, lines) = render_image_quadrant(&resize_pixel_crisp(img, px_w, px_h), false);
+                let (_, lines) = render_image_seamless(&resize_pixel_crisp(img, px_w, px_h), false);
                 (lines, *d)
             })
             .collect();
         let sprite_rows = rendered.first().map(|(l, _)| l.len()).unwrap_or(0);
-        let sprite_cols = (px_w / 2) as usize;
+        let sprite_cols = px_w as usize;
         let left_pad = " ".repeat(tw.saturating_sub(sprite_cols) / 2);
         let top_pad = th.saturating_sub(sprite_rows + 3) / 2;
         let header_line = center_str(&header_txt, tw)
@@ -1859,7 +1919,7 @@ fn render_gfx_gallery(
                 if iw <= 128 && ih <= 128 {
                     scale_pixel_art_for_gfx(img, unit_px, unit_px)
                 } else {
-                    img.resize(unit_px, unit_px, FilterType::Lanczos3).to_rgba8()
+                    apply_gb_filter_rgba(&img.resize(unit_px, unit_px, FilterType::Lanczos3).to_rgba8())
                 }
             };
             row_art_h = row_art_h.max(r.height());
@@ -1967,14 +2027,14 @@ fn render_vs_gfx(
     } else if img1.width() <= 128 && img1.height() <= 128 {
         scale_pixel_art_for_gfx(&img1, mw1, mh1)
     } else {
-        img1.resize(mw1, mh1, FilterType::Lanczos3).to_rgba8()
+        apply_gb_filter_rgba(&img1.resize(mw1, mh1, FilterType::Lanczos3).to_rgba8())
     };
     let r2 = if pixel_art {
         scale_pixel_art_for_gfx(&img2, mw2, mh2)
     } else if img2.width() <= 128 && img2.height() <= 128 {
         scale_pixel_art_for_gfx(&img2, mw2, mh2)
     } else {
-        img2.resize(mw2, mh2, FilterType::Lanczos3).to_rgba8()
+        apply_gb_filter_rgba(&img2.resize(mw2, mh2, FilterType::Lanczos3).to_rgba8())
     };
 
     let lbl_scale: u32 = if slot_w >= 320 { 3 } else { 2 };
