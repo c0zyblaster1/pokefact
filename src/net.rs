@@ -1,7 +1,10 @@
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::{self, BufRead, BufReader, Cursor, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,6 +35,12 @@ use crate::{
 };
 
 const DEFAULT_PORT: u16 = 7788;
+const DEFAULT_RELAY: &str = "https://ntfy.sh";
+
+const ROOM_WORDS: [&str; 16] = [
+    "GENGAR", "ZARD", "MEWTWO", "PIKA", "LUCARIO", "CHOMP", "RAYQ", "UMBREON",
+    "EEVEE", "ARCEUS", "TYRAN", "SCIZOR", "METAG", "DRAGA", "GREN", "MIMIKYU",
+];
 
 const TAUNTS: [&str; 6] = [
     "Good luck, have fun!",
@@ -194,6 +203,281 @@ impl FieldState {
     }
 }
 
+struct NetMetrics {
+    is_global: bool,
+    room_label: String,
+    rtt_ms: Option<u64>,
+    min_rtt: Option<u64>,
+    max_rtt: Option<u64>,
+    jitter_ms: u64,
+    tx_pkts: u64,
+    rx_pkts: u64,
+    next_pid: u64,
+    last_ping_at: Instant,
+    pending_pings: HashMap<u64, Instant>,
+    opp_ready: bool,
+}
+
+impl NetMetrics {
+    fn new(is_global: bool, room_label: String) -> Self {
+        Self {
+            is_global,
+            room_label,
+            rtt_ms: None,
+            min_rtt: None,
+            max_rtt: None,
+            jitter_ms: 0,
+            tx_pkts: 0,
+            rx_pkts: 0,
+            next_pid: 1,
+            last_ping_at: Instant::now() - Duration::from_secs(30),
+            pending_pings: HashMap::new(),
+            opp_ready: false,
+        }
+    }
+
+    fn ping_interval(&self) -> Duration {
+        if self.is_global { Duration::from_secs(7) } else { Duration::from_millis(2500) }
+    }
+
+    fn record_pong(&mut self, pid: u64) {
+        if let Some(sent) = self.pending_pings.remove(&pid) {
+            let ms = sent.elapsed().as_millis().max(1) as u64;
+            if let Some(prev) = self.rtt_ms {
+                self.jitter_ms = ms.abs_diff(prev);
+            }
+            self.rtt_ms = Some(ms);
+            self.min_rtt = Some(self.min_rtt.map(|m| m.min(ms)).unwrap_or(ms));
+            self.max_rtt = Some(self.max_rtt.map(|m| m.max(ms)).unwrap_or(ms));
+        }
+        if self.pending_pings.len() > 24 {
+            let now = Instant::now();
+            self.pending_pings.retain(|_, t| now.duration_since(*t) < Duration::from_secs(20));
+        }
+    }
+
+    fn quality_badge(&self) -> (&'static str, Rgb) {
+        match self.rtt_ms {
+            None => ("▁▁▁▁", (145, 155, 175)),
+            Some(ms) if ms < 85 => ("▂▄▆█", (85, 245, 135)),
+            Some(ms) if ms < 165 => ("▂▄▆░", (80, 230, 255)),
+            Some(ms) if ms < 280 => ("▂▄░░", (255, 215, 70)),
+            Some(_) => ("▂░░░", (255, 95, 95)),
+        }
+    }
+
+    fn ping_text(&self) -> String {
+        match self.rtt_ms {
+            Some(ms) => format!("{}ms", ms),
+            None => "...".into(),
+        }
+    }
+}
+
+enum TransportInner {
+    Lan(TcpStream),
+    Relay {
+        tx: Sender<String>,
+        role: &'static str,
+        seq: u64,
+        stop: Arc<AtomicBool>,
+    },
+}
+
+struct NetLink {
+    inner: TransportInner,
+    rx: Receiver<Value>,
+    metrics: NetMetrics,
+}
+
+impl NetLink {
+    fn from_lan(stream: TcpStream, label: String) -> Option<Self> {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
+        let clone_s = stream.try_clone().ok()?;
+        let (tx, rx) = mpsc::channel::<Value>();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(clone_s);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(json!({"type": "disconnect"}));
+                        break;
+                    }
+                    Ok(_) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                            if tx.send(v).is_err() { break; }
+                        }
+                    }
+                }
+            }
+        });
+        Some(Self {
+            inner: TransportInner::Lan(stream),
+            rx,
+            metrics: NetMetrics::new(false, label),
+        })
+    }
+
+    fn from_relay(room_code: &str, role: &'static str) -> Self {
+        let base = env::var("POKEFACT_RELAY").unwrap_or_else(|_| DEFAULT_RELAY.to_string());
+        let base_trim = base.trim_end_matches('/').to_string();
+        let slug: String = room_code.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == '-').collect();
+        let topic = format!("pokefact-pvp-{}", slug);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let post_url = format!("{}/{}", base_trim, topic);
+        let stop_w = stop.clone();
+        thread::spawn(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(10))
+                .timeout_read(Duration::from_secs(12))
+                .timeout_write(Duration::from_secs(10))
+                .build();
+            while let Ok(body) = out_rx.recv() {
+                if stop_w.load(Ordering::Relaxed) { break; }
+                for _ in 0..2 {
+                    if agent.post(&post_url).set("User-Agent", "pokefact/1.0").send_string(&body).is_ok() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
+        });
+
+        let (in_tx, in_rx) = mpsc::channel::<Value>();
+        let sub_base = format!("{}/{}/json", base_trim, topic);
+        let stop_r = stop.clone();
+        thread::spawn(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(12))
+                .build();
+            let mut last_id = String::new();
+            let mut seen_seqs: HashSet<u64> = HashSet::new();
+            let mut fail_streak = 0u32;
+
+            while !stop_r.load(Ordering::Relaxed) {
+                let url = if last_id.is_empty() {
+                    format!("{}?since=30s", sub_base)
+                } else {
+                    format!("{}?since={}", sub_base, last_id)
+                };
+                match agent.get(&url).set("User-Agent", "pokefact/1.0").call() {
+                    Ok(resp) => {
+                        fail_streak = 0;
+                        let mut reader = BufReader::new(resp.into_reader());
+                        let mut line = String::new();
+                        loop {
+                            if stop_r.load(Ordering::Relaxed) { break; }
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let Ok(env_v) = serde_json::from_str::<Value>(line.trim()) else { continue; };
+                                    if let Some(id) = env_v["id"].as_str() {
+                                        last_id = id.to_string();
+                                    }
+                                    if env_v["event"].as_str() != Some("message") { continue; }
+                                    let Some(msg_s) = env_v["message"].as_str() else { continue; };
+                                    let Ok(pkt) = serde_json::from_str::<Value>(msg_s) else { continue; };
+                                    if pkt["from"].as_str() == Some(role) { continue; }
+                                    if let Some(sq) = pkt["seq"].as_u64() {
+                                        if !seen_seqs.insert(sq) { continue; }
+                                    }
+                                    if in_tx.send(pkt).is_err() { return; }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        fail_streak += 1;
+                        if fail_streak >= 8 {
+                            let _ = in_tx.send(json!({"type": "disconnect"}));
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(600));
+                    }
+                }
+            }
+        });
+
+        Self {
+            inner: TransportInner::Relay { tx: out_tx, role, seq: 1, stop },
+            rx: in_rx,
+            metrics: NetMetrics::new(true, room_code.to_uppercase()),
+        }
+    }
+
+    fn send(&mut self, mut val: Value) -> bool {
+        self.metrics.tx_pkts += 1;
+        match &mut self.inner {
+            TransportInner::Lan(stream) => {
+                if writeln!(stream, "{}", val).is_err() { return false; }
+                stream.flush().is_ok()
+            }
+            TransportInner::Relay { tx, role, seq, .. } => {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("from".into(), Value::String((*role).to_string()));
+                    obj.insert("seq".into(), json!(*seq));
+                }
+                *seq += 1;
+                tx.send(val.to_string()).is_ok()
+            }
+        }
+    }
+
+    fn send_ping(&mut self) {
+        let pid = self.metrics.next_pid;
+        self.metrics.next_pid += 1;
+        self.metrics.last_ping_at = Instant::now();
+        self.metrics.pending_pings.insert(pid, Instant::now());
+        let _ = self.send(json!({"type": "ping", "pid": pid}));
+    }
+
+    fn maybe_heartbeat(&mut self) {
+        if self.metrics.last_ping_at.elapsed() >= self.metrics.ping_interval() {
+            self.send_ping();
+        }
+    }
+
+    fn poll_packet(&mut self) -> Option<Value> {
+        loop {
+            let pkt = self.rx.try_recv().ok()?;
+            self.metrics.rx_pkts += 1;
+            match pkt["type"].as_str().unwrap_or("") {
+                "ping" => {
+                    if let Some(pid) = pkt["pid"].as_u64() {
+                        let _ = self.send(json!({"type": "pong", "pid": pid}));
+                    }
+                    continue;
+                }
+                "pong" => {
+                    if let Some(pid) = pkt["pid"].as_u64() {
+                        self.metrics.record_pong(pid);
+                    }
+                    continue;
+                }
+                _ => return Some(pkt),
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        if let TransportInner::Relay { stop, .. } = &self.inner {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for NetLink {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 #[derive(Clone)]
 struct PvpFighter {
     id: i64,
@@ -307,14 +591,14 @@ impl PvpFighter {
 
     fn to_wire_spec(&self) -> Value {
         json!({
-            "slug": self.raw_slug,
-            "nickname": self.name,
-            "item": self.item.tag(),
-            "ability": self.ability,
-            "nature": self.nature,
-            "tera_type": self.tera_type,
-            "shiny": self.color == (255, 215, 70),
-            "moves": self.moves.iter().map(|m| m.name.to_lowercase().replace(' ', "-")).collect::<Vec<_>>()
+            "s": self.raw_slug,
+            "n": self.name,
+            "i": self.item.tag(),
+            "a": self.ability,
+            "nt": self.nature,
+            "t": self.tera_type,
+            "sh": self.color == (255, 215, 70),
+            "m": self.moves.iter().map(|m| m.name.to_lowercase().replace(' ', "-")).collect::<Vec<_>>()
         })
     }
 
@@ -449,32 +733,16 @@ fn detect_local_ip() -> String {
     "127.0.0.1".into()
 }
 
-fn send_packet(stream: &mut TcpStream, val: &Value) -> bool {
-    if writeln!(stream, "{}", val).is_err() { return false; }
-    stream.flush().is_ok()
+fn generate_room_code() -> String {
+    let s = rand_seed();
+    let word = ROOM_WORDS[(s as usize) % ROOM_WORDS.len()];
+    let num = 1000 + ((s.wrapping_mul(7919) >> 8) % 9000);
+    format!("{}-{}", word, num)
 }
 
-fn spawn_reader(stream: TcpStream) -> Receiver<Value> {
-    let (tx, rx) = mpsc::channel::<Value>();
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => {
-                    let _ = tx.send(json!({"type": "disconnect"}));
-                    break;
-                }
-                Ok(_) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
-                        if tx.send(v).is_err() { break; }
-                    }
-                }
-            }
-        }
-    });
-    rx
+fn looks_like_lan_addr(target: &str) -> bool {
+    let t = target.trim();
+    t.contains('.') || t.contains(':') || t.eq_ignore_ascii_case("localhost")
 }
 
 fn load_local_specs(team_spec: Option<&str>, shiny: bool) -> Vec<CustomMonSpec> {
@@ -506,16 +774,16 @@ fn build_squad_from_specs(specs: &[CustomMonSpec], back_sprite: bool, shiny: boo
 
 fn wire_specs_to_custom(arr: &[Value]) -> Vec<CustomMonSpec> {
     arr.iter().filter_map(|v| {
-        Some(CustomMonSpec {
-            slug: v["slug"].as_str()?.to_string(),
-            nickname: v["nickname"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            item: v["item"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            ability: v["ability"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            nature: v["nature"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            tera_type: v["tera_type"].as_str().filter(|s| !s.is_empty()).map(String::from),
-            shiny: v["shiny"].as_bool().unwrap_or(false),
-            moves: v["moves"].as_array().map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect()).unwrap_or_default(),
-        })
+        let slug = v["s"].as_str().or_else(|| v["slug"].as_str())?.to_string();
+        let nick = v["n"].as_str().or_else(|| v["nickname"].as_str()).filter(|s| !s.is_empty()).map(String::from);
+        let item = v["i"].as_str().or_else(|| v["item"].as_str()).filter(|s| !s.is_empty()).map(String::from);
+        let abil = v["a"].as_str().or_else(|| v["ability"].as_str()).filter(|s| !s.is_empty()).map(String::from);
+        let nat = v["nt"].as_str().or_else(|| v["nature"].as_str()).filter(|s| !s.is_empty()).map(String::from);
+        let tera = v["t"].as_str().or_else(|| v["tera_type"].as_str()).filter(|s| !s.is_empty()).map(String::from);
+        let shiny = v["sh"].as_bool().or_else(|| v["shiny"].as_bool()).unwrap_or(false);
+        let moves = v["m"].as_array().or_else(|| v["moves"].as_array())
+            .map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect()).unwrap_or_default();
+        Some(CustomMonSpec { slug, nickname: nick, item, ability: abil, nature: nat, tera_type: tera, shiny, moves })
     }).collect()
 }
 
@@ -778,19 +1046,19 @@ fn current_left_cw() -> usize {
 fn build_pvp_menu(
     page: MenuPage, my_team: &[PvpFighter], my_act: usize, opp: &PvpFighter,
     op_side: SideField, field: FieldState, tera_armed: bool, force_switch: bool,
-    track: BgmTrack, muted: bool, cw: usize,
+    metrics: &NetMetrics, track: BgmTrack, muted: bool, cw: usize,
 ) -> [String; 4] {
     let (dim, gold, cyan, green, pink, red) = ((175, 200, 225), (255, 215, 70), (80, 235, 255), (95, 235, 130), (255, 135, 200), (255, 105, 105));
     let me = &my_team[my_act];
     match page {
         MenuPage::Main => {
             let tera_s = if me.terastallized { format!("★TERA:{}", me.tera_type) }
-                else if tera_armed { format!("✦TERA ARMED:{}", me.tera_type) }
+                else if tera_armed { format!("✦ARMED:{}", me.tera_type) }
                 else { format!("[T] TERA:{}", me.tera_type) };
-            let r0 = pad_right(&format!("LAN PvP CONSOLE — {} | {} | BGM: {}", me.name, tera_s, if muted { "OFF" } else { track.name() }), cw).truecolor(gold.0, gold.1, gold.2).bold().to_string();
+            let r0 = pad_right(&format!("ONLINE PvP — {} | {} | PING {} | BGM:{}", me.name, tera_s, metrics.ping_text(), if muted { "OFF" } else { track.name() }), cw).truecolor(gold.0, gold.1, gold.2).bold().to_string();
             let r1 = two_col_row("[1] ▶ FIGHT (Secret Move)", red, true, &format!("[2] ⇄ TEAM ({}/{} Alive)", my_team.iter().filter(|f| f.hp > 0).count(), my_team.len()), cyan, true, cw);
             let r2 = two_col_row("[3] ♪ RADIO (8 Tracks)", pink, true, "[4] 💬 TAUNT / CHAT", green, true, cw);
-            let r3 = two_col_row("[5] ✕ FORFEIT MATCH", (220, 175, 105), true, "[T] Arm Tera  [C] Cry  [M] Mute", dim, false, cw);
+            let r3 = two_col_row("[5] ✕ FORFEIT MATCH", (220, 175, 105), true, "[T] Tera [P] Ping [C] Cry [M] Mute", dim, false, cw);
             [r0, r1, r2, r3]
         }
         MenuPage::Fight => {
@@ -858,8 +1126,8 @@ fn build_pvp_menu(
 #[allow(clippy::too_many_arguments)]
 fn build_pvp_telemetry(
     my_team: &[PvpFighter], my_act: usize, op_team: &[PvpFighter], op_act: usize,
-    my_side: SideField, op_side: SideField, field: FieldState, chats: &[String],
-    tel_w: usize, total_rows: usize,
+    my_side: SideField, op_side: SideField, field: FieldState, metrics: &NetMetrics,
+    chats: &[String], tel_w: usize, total_rows: usize,
 ) -> Vec<String> {
     let (p1, p2) = (&my_team[my_act], &op_team[op_act]);
     let mut rows = Vec::new();
@@ -871,15 +1139,24 @@ fn build_pvp_telemetry(
     let wp_fill = ((wp as usize * wp_bw + 50) / 100).clamp(1, wp_bw);
     let wp_bar = format!("{}{}", "█".repeat(wp_fill).truecolor(90, 240, 130), "█".repeat(wp_bw - wp_fill).truecolor(240, 85, 95));
 
-    rows.push(center_str("LAN PvP TACTICAL HUD", tel_w).truecolor(255, 145, 235).bold().to_string());
+    let (sig_bars, sig_c) = metrics.quality_badge();
+    let mode_s = if metrics.is_global { "GLOBAL" } else { "LAN" };
+    let ping_line = format!("{} {}  PING {} (±{}ms)", sig_bars, mode_s, metrics.ping_text(), metrics.jitter_ms);
+    let pkt_line = format!("ROOM:{} | TX:{} RX:{}", metrics.room_label.chars().take(11).collect::<String>(), metrics.tx_pkts, metrics.rx_pkts);
+    let opp_st = if metrics.opp_ready { "RIVAL: LOCKED IN ✓" } else { "RIVAL: THINKING..." };
+
+    rows.push(center_str("NET & TACTICAL HUD", tel_w).truecolor(255, 145, 235).bold().to_string());
     rows.push(sep.clone());
+    rows.push(pad_right(&ping_line, tel_w).truecolor(sig_c.0, sig_c.1, sig_c.2).bold().to_string());
+    rows.push(pad_right(&pkt_line, tel_w).truecolor(175, 200, 225).to_string());
+    rows.push(pad_right(opp_st, tel_w).truecolor(if metrics.opp_ready { 90 } else { 255 }, if metrics.opp_ready { 245 } else { 215 }, if metrics.opp_ready { 135 } else { 95 }).bold().to_string());
+    rows.push(sep.clone());
+
     rows.push(format!("WIN {} {:>2}%{}", wp_bar, wp, " ".repeat(tel_w.saturating_sub(8 + wp_bw))));
     rows.push(pad_right(&format!("WTH: {}  TRN: {}", field.weather.tag(), field.terrain.tag()), tel_w).truecolor(130, 225, 255).to_string());
     rows.push(pad_right(&format!("YOU: {}", my_side.summary()), tel_w).truecolor(140, 235, 165).to_string());
     rows.push(pad_right(&format!("OPP: {}", op_side.summary()), tel_w).truecolor(255, 140, 140).to_string());
-    rows.push(sep.clone());
-    rows.push(pad_right(&format!("SPEED: YOU {:>3} vs OPP {:>3}", sp1, sp2), tel_w).truecolor(255, 215, 70).bold().to_string());
-    let ord = if p1_first { format!("▸ YOU FIRST ({:+})", sp1 - sp2) } else { format!("▸ OPP FIRST ({:+})", sp2 - sp1) };
+    let ord = if p1_first { format!("SPE {:>3}v{:<3} ▸ YOU 1ST", sp1, sp2) } else { format!("SPE {:>3}v{:<3} ▸ OPP 1ST", sp1, sp2) };
     rows.push(pad_right(&ord, tel_w).truecolor(if p1_first { 90 } else { 255 }, if p1_first { 240 } else { 110 }, if p1_first { 130 } else { 110 }).bold().to_string());
     rows.push(sep.clone());
 
@@ -902,8 +1179,8 @@ fn build_pvp_telemetry(
         rows.push(pad_right(&line, tel_w).truecolor(mc.0, mc.1, mc.2).to_string());
     }
     rows.push(sep.clone());
-    rows.push(pad_right("PVP LIVE CHAT", tel_w).truecolor(120, 240, 255).bold().to_string());
-    let start_c = chats.len().saturating_sub(3);
+    rows.push(pad_right("LIVE CHAT ([4] Taunt)", tel_w).truecolor(120, 240, 255).bold().to_string());
+    let start_c = chats.len().saturating_sub(2);
     for c in chats.iter().skip(start_c) {
         rows.push(pad_right(c, tel_w).truecolor(235, 225, 165).to_string());
     }
@@ -917,7 +1194,7 @@ fn build_pvp_telemetry(
 fn draw_pvp_frame(
     out: &mut io::Stdout, gfx: &mut PvpGfx, my_team: &[PvpFighter], my_act: usize,
     op_team: &[PvpFighter], op_act: usize, my_side: SideField, op_side: SideField,
-    title: &str, field: FieldState, logs: &[(String, Rgb)], chats: &[String],
+    title: &str, field: FieldState, metrics: &NetMetrics, logs: &[(String, Rgb)], chats: &[String],
     fx_override: Option<(&str, Rgb)>, menu_rows: &[String; 4],
     pose1: Pose, pose2: Pose, shake_dx: i32, force_ui: bool,
 ) {
@@ -1006,7 +1283,7 @@ fn draw_pvp_frame(
 
     let body_rows = (if show_hud3 { 5 } else { 4 }) + arena_h + log_h + 1 + menu_h;
     let tel_rows = if show_tel {
-        build_pvp_telemetry(my_team, my_act, op_team, op_act, my_side, op_side, field, chats, tel_w, body_rows)
+        build_pvp_telemetry(my_team, my_act, op_team, op_act, my_side, op_side, field, metrics, chats, tel_w, body_rows)
     } else { vec![] };
 
     let accent = if p1.terastallized { (255, 130, 235) } else { (195, 120, 255) };
@@ -1026,7 +1303,12 @@ fn draw_pvp_frame(
         let bot = if show_tel { format!("╰{}┴{}╯", "─".repeat(left_in), "─".repeat(tel_in)) } else { format!("╰{}╯", "─".repeat(left_in)) }.truecolor(accent.0, accent.1, accent.2);
 
         let mut left_lines: Vec<Option<String>> = Vec::with_capacity(body_rows);
-        let hdr_s = if field.weather == Weather::None { title.to_string() } else { format!("{} | {}", title, field.weather.tag()) };
+        let (sig_bars, _) = metrics.quality_badge();
+        let hdr_s = if field.weather == Weather::None {
+            format!("{} | {} {}", title, sig_bars, metrics.ping_text())
+        } else {
+            format!("{} | {} | {}", title, field.weather.tag(), metrics.ping_text())
+        };
         left_lines.push(Some(center_str(&hdr_s, cw).truecolor(255, 215, 70).bold().to_string()));
         left_lines.push(None);
 
@@ -1163,7 +1445,7 @@ fn draw_pvp_frame(
 fn pvp_pause(
     out: &mut io::Stdout, gfx: &mut PvpGfx, my_team: &[PvpFighter], my_act: usize,
     op_team: &[PvpFighter], op_act: usize, my_side: SideField, op_side: SideField,
-    title: &str, field: FieldState, logs: &[(String, Rgb)], chats: &[String],
+    title: &str, field: FieldState, metrics: &NetMetrics, logs: &[(String, Rgb)], chats: &[String],
     fx_text: &str, fx_col: Rgb, bgm_lbl: &str, pose1: Pose, pose2: Pose, shake_dx: i32, dur_ms: u64,
 ) {
     let start = Instant::now();
@@ -1174,12 +1456,12 @@ fn pvp_pause(
         }
         let cw = current_left_cw();
         let busy = [
-            center_str("⚔  SYNCHRONIZED LAN PvP TURN  ⚔", cw).truecolor(255, 215, 70).bold().to_string(),
+            center_str("⚔  SYNCHRONIZED ONLINE PvP TURN  ⚔", cw).truecolor(255, 215, 70).bold().to_string(),
             " ".repeat(cw),
-            center_str(&format!("BGM: {}  |  Peer Link Active", bgm_lbl), cw).truecolor(175, 200, 225).to_string(),
+            center_str(&format!("PING: {}  |  BGM: {}", metrics.ping_text(), bgm_lbl), cw).truecolor(175, 200, 225).to_string(),
             " ".repeat(cw),
         ];
-        draw_pvp_frame(out, gfx, my_team, my_act, op_team, op_act, my_side, op_side, title, field, logs, chats, Some((fx_text, fx_col)), &busy, pose1, pose2, shake_dx, first);
+        draw_pvp_frame(out, gfx, my_team, my_act, op_team, op_act, my_side, op_side, title, field, metrics, logs, chats, Some((fx_text, fx_col)), &busy, pose1, pose2, shake_dx, first);
         first = false;
     }
 }
@@ -1242,25 +1524,22 @@ fn parse_action_pkt(v: &Value) -> Option<NetAction> {
     }
 }
 
-fn send_action_pkt(stream: &mut TcpStream, turn: u32, act: NetAction) -> bool {
+fn send_action_pkt(link: &mut NetLink, turn: u32, act: NetAction) -> bool {
     let val = match act {
         NetAction::Move { slot, tera } => json!({"type": "action", "turn": turn, "kind": "move", "idx": slot, "tera": tera}),
         NetAction::Switch(idx) => json!({"type": "action", "turn": turn, "kind": "switch", "idx": idx}),
         NetAction::Forfeit => json!({"type": "action", "turn": turn, "kind": "forfeit", "idx": 0}),
     };
-    send_packet(stream, &val)
+    link.send(val)
 }
 
 fn map_pvp_tap(page: MenuPage, row_off: usize, right_half: bool, narrow_fight: bool) -> Option<KeyCode> {
     match page {
         MenuPage::Main => match (row_off, right_half) {
             (0, true) => Some(KeyCode::Char('t')),
-            (1, false) => Some(KeyCode::Char('1')),
-            (1, true) => Some(KeyCode::Char('2')),
-            (2, false) => Some(KeyCode::Char('3')),
-            (2, true) => Some(KeyCode::Char('4')),
-            (3, false) => Some(KeyCode::Char('5')),
-            (3, true) => Some(KeyCode::Char('m')),
+            (1, false) => Some(KeyCode::Char('1')), (1, true) => Some(KeyCode::Char('2')),
+            (2, false) => Some(KeyCode::Char('3')), (2, true) => Some(KeyCode::Char('4')),
+            (3, false) => Some(KeyCode::Char('5')), (3, true) => Some(KeyCode::Char('p')),
             _ => None,
         },
         MenuPage::Fight => if narrow_fight {
@@ -1296,7 +1575,7 @@ fn map_pvp_tap(page: MenuPage, row_off: usize, right_half: bool, narrow_fight: b
 
 #[allow(clippy::too_many_arguments)]
 fn choose_and_sync_actions(
-    out: &mut io::Stdout, gfx: &mut PvpGfx, stream: &mut TcpStream, rx: &Receiver<Value>,
+    out: &mut io::Stdout, gfx: &mut PvpGfx, link: &mut NetLink,
     my_team: &[PvpFighter], my_act: usize, op_team: &[PvpFighter], op_act: usize,
     my_side: SideField, op_side: SideField, title: &str, field: FieldState, turn: u32,
     logs: &mut Vec<(String, Rgb)>, chats: &mut Vec<String>,
@@ -1307,14 +1586,18 @@ fn choose_and_sync_actions(
     let mut local_act: Option<NetAction> = None;
     let mut remote_act: Option<NetAction> = None;
     let mut force_ui = true;
+    let mut last_rtt_seen = link.metrics.rtt_ms;
+    link.metrics.opp_ready = false;
+
     let p1_pose = Pose { hide: my_team[my_act].hp == 0, ..Pose::default() };
     let p2_pose = Pose { hide: op_team[op_act].hp == 0, ..Pose::default() };
 
     loop {
-        while let Ok(pkt) = rx.try_recv() {
+        link.maybe_heartbeat();
+        while let Some(pkt) = link.poll_packet() {
             match pkt["type"].as_str().unwrap_or("") {
                 "disconnect" => {
-                    push_log(logs, "Opponent disconnected from LAN session.".into(), (255, 100, 100));
+                    push_log(logs, "Opponent disconnected from match.".into(), (255, 100, 100));
                     return None;
                 }
                 "chat" => {
@@ -1328,16 +1611,23 @@ fn choose_and_sync_actions(
                     }
                 }
                 "action" => {
-                    if let Some(a) = parse_action_pkt(&pkt) {
-                        remote_act = Some(a);
-                        if local_act.is_none() {
-                            push_log(logs, "Opponent locked in their turn! Make your move!".into(), (120, 240, 255));
-                            force_ui = true;
+                    if pkt["turn"].as_u64().map(|t| t as u32 == turn).unwrap_or(true) {
+                        if let Some(a) = parse_action_pkt(&pkt) {
+                            remote_act = Some(a);
+                            link.metrics.opp_ready = true;
+                            if local_act.is_none() {
+                                push_log(logs, "Rival locked in! Make your move!".into(), (120, 240, 255));
+                                force_ui = true;
+                            }
                         }
                     }
                 }
                 _ => {}
             }
+        }
+        if link.metrics.rtt_ms != last_rtt_seen {
+            last_rtt_seen = link.metrics.rtt_ms;
+            force_ui = true;
         }
 
         if let (Some(la), Some(ra)) = (local_act, remote_act) {
@@ -1347,18 +1637,18 @@ fn choose_and_sync_actions(
         let cw = current_left_cw();
         let menu = if local_act.is_some() {
             [
-                center_str("★  MOVE LOCKED IN — WAITING FOR OPPONENT...  ★", cw).truecolor(95, 245, 145).bold().to_string(),
+                center_str("★  MOVE LOCKED IN — WAITING FOR RIVAL...  ★", cw).truecolor(95, 245, 145).bold().to_string(),
                 " ".repeat(cw),
-                center_str("Live animations & chat active | Press [M] Mute or [Q] Forfeit", cw).truecolor(175, 200, 225).to_string(),
+                center_str(&format!("PING: {} (±{}ms)  |  [P] Ping  [M] Mute  [Q] Forfeit", link.metrics.ping_text(), link.metrics.jitter_ms), cw).truecolor(175, 200, 225).to_string(),
                 " ".repeat(cw),
             ]
         } else {
-            build_pvp_menu(page, my_team, my_act, &op_team[op_act], op_side, field, tera_armed, false, *track, bgm.is_muted(), cw)
+            build_pvp_menu(page, my_team, my_act, &op_team[op_act], op_side, field, tera_armed, false, &link.metrics, *track, bgm.is_muted(), cw)
         };
         let hint = if local_act.is_none() && page == MenuPage::Fight && cw < 74 {
             Some(("FIGHT: [1-4] Move | [T] Tera | [0/ESC] Back", (255, 130, 120)))
         } else { None };
-        draw_pvp_frame(out, gfx, my_team, my_act, op_team, op_act, my_side, op_side, title, field, logs, chats, hint, &menu, p1_pose, p2_pose, 0, force_ui);
+        draw_pvp_frame(out, gfx, my_team, my_act, op_team, op_act, my_side, op_side, title, field, &link.metrics, logs, chats, hint, &menu, p1_pose, p2_pose, 0, force_ui);
         force_ui = false;
 
         if event::poll(Duration::from_millis(16)).unwrap_or(false) {
@@ -1366,15 +1656,14 @@ fn choose_and_sync_actions(
                 let code_opt = match ev {
                     Event::Key(k) if k.kind == KeyEventKind::Press => {
                         if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')) {
-                            let _ = send_action_pkt(stream, turn, NetAction::Forfeit);
+                            let _ = send_action_pkt(link, turn, NetAction::Forfeit);
                             return Some((NetAction::Forfeit, remote_act.unwrap_or(NetAction::Forfeit)));
                         }
                         Some(k.code)
                     }
                     Event::Mouse(me) if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) && local_act.is_none() => {
                         let (mr, mc, mw) = gfx.menu_rect;
-                        let mx = me.column as usize + 1;
-                        let my = me.row as usize + 1;
+                        let (mx, my) = (me.column as usize + 1, me.row as usize + 1);
                         if my >= mr && my < mr + 4 && mx >= mc && mx < mc + mw {
                             map_pvp_tap(page, my - mr, mx >= mc + mw / 2, cw < 74)
                         } else { None }
@@ -1385,8 +1674,14 @@ fn choose_and_sync_actions(
                 let Some(code) = code_opt else { continue; };
                 let muted = bgm.is_muted();
                 if matches!(code, KeyCode::Char('m') | KeyCode::Char('M')) { bgm.toggle_mute(); force_ui = true; continue; }
+                if matches!(code, KeyCode::Char('p') | KeyCode::Char('P')) {
+                    link.send_ping();
+                    play_sfx(SfxKind::Cursor, muted);
+                    force_ui = true;
+                    continue;
+                }
                 if matches!(code, KeyCode::Char('q') | KeyCode::Char('Q')) {
-                    let _ = send_action_pkt(stream, turn, NetAction::Forfeit);
+                    let _ = send_action_pkt(link, turn, NetAction::Forfeit);
                     return Some((NetAction::Forfeit, remote_act.unwrap_or(NetAction::Forfeit)));
                 }
                 if local_act.is_some() { continue; }
@@ -1409,7 +1704,7 @@ fn choose_and_sync_actions(
                         KeyCode::Char('3') => { play_sfx(SfxKind::Confirm, muted); page = MenuPage::Music; force_ui = true; }
                         KeyCode::Char('4') => { play_sfx(SfxKind::Confirm, muted); page = MenuPage::Taunt; force_ui = true; }
                         KeyCode::Char('5') | KeyCode::Esc => {
-                            let _ = send_action_pkt(stream, turn, NetAction::Forfeit);
+                            let _ = send_action_pkt(link, turn, NetAction::Forfeit);
                             local_act = Some(NetAction::Forfeit);
                             force_ui = true;
                         }
@@ -1425,7 +1720,7 @@ fn choose_and_sync_actions(
                             if me.moves.get(slot).map(|m| m.pp > 0).unwrap_or(false) && !locked && !av_block {
                                 play_sfx(SfxKind::Confirm, muted);
                                 let a = NetAction::Move { slot, tera: tera_armed };
-                                if !send_action_pkt(stream, turn, a) { return None; }
+                                if !send_action_pkt(link, turn, a) { return None; }
                                 local_act = Some(a);
                                 force_ui = true;
                             }
@@ -1439,7 +1734,7 @@ fn choose_and_sync_actions(
                             if idx != my_act && my_team.get(idx).map(|f| f.hp > 0).unwrap_or(false) {
                                 play_sfx(SfxKind::Confirm, muted);
                                 let a = NetAction::Switch(idx);
-                                if !send_action_pkt(stream, turn, a) { return None; }
+                                if !send_action_pkt(link, turn, a) { return None; }
                                 local_act = Some(a);
                                 force_ui = true;
                             }
@@ -1450,7 +1745,7 @@ fn choose_and_sync_actions(
                         KeyCode::Char('0') | KeyCode::Esc | KeyCode::Backspace => { play_sfx(SfxKind::Back, muted); page = MenuPage::Main; force_ui = true; }
                         KeyCode::Char(c) if ('1'..='6').contains(&c) => {
                             let msg = TAUNTS[(c as usize) - ('1' as usize)];
-                            let _ = send_packet(stream, &json!({"type": "chat", "text": msg}));
+                            let _ = link.send(json!({"type": "chat", "text": msg}));
                             chats.push(format!("YOU: {}", msg));
                             if chats.len() > 16 { chats.remove(0); }
                             push_log(logs, format!("💬 YOU: {}", msg), (120, 240, 255));
@@ -1477,7 +1772,7 @@ fn choose_and_sync_actions(
 
 #[allow(clippy::too_many_arguments)]
 fn sync_forced_switch(
-    out: &mut io::Stdout, gfx: &mut PvpGfx, stream: &mut TcpStream, rx: &Receiver<Value>,
+    out: &mut io::Stdout, gfx: &mut PvpGfx, link: &mut NetLink,
     my_team: &[PvpFighter], my_act: usize, op_team: &[PvpFighter], op_act: usize,
     my_side: SideField, op_side: SideField, title: &str, field: FieldState,
     logs: &mut Vec<(String, Rgb)>, chats: &mut Vec<String>,
@@ -1487,7 +1782,7 @@ fn sync_forced_switch(
         let alive: Vec<usize> = my_team.iter().enumerate().filter(|(_, f)| f.hp > 0).map(|(i, _)| i).collect();
         if alive.len() == 1 {
             let i = alive[0];
-            let _ = send_packet(stream, &json!({"type": "fswitch", "idx": i}));
+            let _ = link.send(json!({"type": "fswitch", "idx": i}));
             Some(i)
         } else { None }
     } else { Some(my_act) };
@@ -1497,7 +1792,8 @@ fn sync_forced_switch(
     let p2_pose = Pose { hide: op_team[op_act].hp == 0, ..Pose::default() };
 
     loop {
-        while let Ok(pkt) = rx.try_recv() {
+        link.maybe_heartbeat();
+        while let Some(pkt) = link.poll_packet() {
             match pkt["type"].as_str().unwrap_or("") {
                 "disconnect" => return None,
                 "fswitch" => if let Some(i) = pkt["idx"].as_u64() { remote_pick = Some(i as usize); force_ui = true; },
@@ -1511,14 +1807,14 @@ fn sync_forced_switch(
 
         let cw = current_left_cw();
         let menu = if local_pick.is_none() {
-            build_pvp_menu(MenuPage::Team, my_team, my_act, &op_team[op_act], op_side, field, false, true, track, muted, cw)
+            build_pvp_menu(MenuPage::Team, my_team, my_act, &op_team[op_act], op_side, field, false, true, &link.metrics, track, muted, cw)
         } else {
             [
-                center_str("WAITING FOR OPPONENT TO SEND NEXT POKEMON...", cw).truecolor(255, 215, 70).bold().to_string(),
+                center_str("WAITING FOR RIVAL TO SEND NEXT POKEMON...", cw).truecolor(255, 215, 70).bold().to_string(),
                 " ".repeat(cw), " ".repeat(cw), " ".repeat(cw),
             ]
         };
-        draw_pvp_frame(out, gfx, my_team, my_act, op_team, op_act, my_side, op_side, title, field, logs, chats, None, &menu, p1_pose, p2_pose, 0, force_ui);
+        draw_pvp_frame(out, gfx, my_team, my_act, op_team, op_act, my_side, op_side, title, field, &link.metrics, logs, chats, None, &menu, p1_pose, p2_pose, 0, force_ui);
         force_ui = false;
 
         if event::poll(Duration::from_millis(16)).unwrap_or(false) {
@@ -1541,7 +1837,7 @@ fn sync_forced_switch(
                         let idx = (c as usize) - ('1' as usize);
                         if my_team.get(idx).map(|f| f.hp > 0).unwrap_or(false) {
                             play_sfx(SfxKind::Confirm, muted);
-                            let _ = send_packet(stream, &json!({"type": "fswitch", "idx": idx}));
+                            let _ = link.send(json!({"type": "fswitch", "idx": idx}));
                             local_pick = Some(idx);
                             force_ui = true;
                         }
@@ -1552,7 +1848,7 @@ fn sync_forced_switch(
     }
 }
 
-fn show_pvp_celebration(out: &mut io::Stdout, won: bool, my_name: &str, opp_name: &str, stats: &PvpStats, reason: &str) {
+fn show_pvp_celebration(out: &mut io::Stdout, won: bool, my_name: &str, opp_name: &str, stats: &PvpStats, metrics: &NetMetrics, reason: &str) {
     let start = Instant::now();
     let spark = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     loop {
@@ -1560,7 +1856,7 @@ fn show_pvp_celebration(out: &mut io::Stdout, won: bool, my_name: &str, opp_name
         let w = tw.saturating_sub(4).clamp(48, 86).min(tw);
         let cw = w.saturating_sub(4);
         let col0 = tw.saturating_sub(w) / 2 + 1;
-        let row0 = th.saturating_sub(18) / 2 + 1;
+        let row0 = th.saturating_sub(20) / 2 + 1;
         let pulse = ((start.elapsed().as_millis() / 320) % 2) == 0;
         let bcol: Rgb = if won { if pulse { (90, 245, 130) } else { (255, 215, 70) } }
             else if pulse { (255, 85, 95) } else { (195, 70, 115) };
@@ -1572,13 +1868,23 @@ fn show_pvp_celebration(out: &mut io::Stdout, won: bool, my_name: &str, opp_name
         let mut push_r = |line: String| { if r <= th { buf.push_str(&format!("\x1b[{};{}H{}", r, col0, line)); } r += 1; };
 
         push_r(format!("╭{}╮", "─".repeat(w - 2)).truecolor(bcol.0, bcol.1, bcol.2).to_string());
-        let hdr = if won { "★   L A N   P v P   V I C T O R Y !   ★" } else { "✖   L A N   P v P   D E F E A T   ✖" };
+        let hdr = if won { "★   O N L I N E   P v P   V I C T O R Y !   ★" } else { "✖   O N L I N E   P v P   D E F E A T   ✖" };
         push_r(format!("{} {} {}", bv, center_str(hdr, cw).truecolor(bcol.0, bcol.1, bcol.2).bold(), bv));
         push_r(format!("{} {} {}", bv, center_str(reason, cw).bright_white().bold(), bv));
         push_r(format!("├{}┤", "─".repeat(w - 2)).truecolor(bcol.0, bcol.1, bcol.2).to_string());
         push_r(format!("{} {} {}", bv, center_str(&format!("FINAL ACTIVE: {} vs {} ({} Turns)", my_name, opp_name, stats.turns.max(1)), cw).truecolor(130, 225, 255), bv));
         push_r(format!("{} {} {}", bv, center_str(&format!("Damage Dealt: {} HP  |  Taken: {} HP  |  KOs: {}", stats.dmg_dealt, stats.dmg_taken, stats.kos), cw).truecolor(255, 215, 110), bv));
         push_r(format!("{} {} {}", bv, center_str(&format!("Biggest Hit: {} HP  |  Crits: {}  |  SE: {}  |  Tera: {}", stats.biggest_hit, stats.crits, stats.super_eff, if stats.tera_used { "YES" } else { "NO" }), cw).truecolor(255, 145, 235), bv));
+        let net_s = format!(
+            "LINK: {} | PING {} (Min {}ms / Max {}ms) | TX:{} RX:{}",
+            if metrics.is_global { "GLOBAL RELAY" } else { "DIRECT LAN" },
+            metrics.ping_text(),
+            metrics.min_rtt.unwrap_or(0),
+            metrics.max_rtt.unwrap_or(0),
+            metrics.tx_pkts,
+            metrics.rx_pkts
+        );
+        push_r(format!("{} {} {}", bv, center_str(&net_s, cw).truecolor(150, 215, 245), bv));
 
         if !stats.hp_timeline.is_empty() {
             push_r(format!("├{}┤", "─".repeat(w - 2)).truecolor(bcol.0, bcol.1, bcol.2).to_string());
@@ -1619,7 +1925,7 @@ fn show_pvp_celebration(out: &mut io::Stdout, won: bool, my_name: &str, opp_name
 
 #[allow(clippy::too_many_arguments)]
 fn run_pvp_session(
-    mut stream: TcpStream, rx: Receiver<Value>, is_host: bool, seed: u32,
+    mut link: NetLink, is_host: bool, seed: u32,
     mut host_team: Vec<PvpFighter>, mut guest_team: Vec<PvpFighter>,
     muted: bool, bgm_override: Option<BgmTrack>,
 ) {
@@ -1633,14 +1939,16 @@ fn run_pvp_session(
 
     if let Some(m) = apply_entry_abilities(&mut host_team[0], &mut guest_team[0], &mut field) { push_log(&mut logs, m, (110, 235, 255)); }
     if let Some(m) = apply_entry_abilities(&mut guest_team[0], &mut host_team[0], &mut field) { push_log(&mut logs, m, (255, 165, 110)); }
-    push_log(&mut logs, "LAN PvP LINK ESTABLISHED! Secret simultaneous turns active!".into(), (95, 245, 145));
+    let mode_tag = if link.metrics.is_global { "GLOBAL" } else { "LAN" };
+    push_log(&mut logs, format!("{} PvP LINK LIVE! Secret simultaneous turns active!", mode_tag), (95, 245, 145));
+    link.send_ping();
 
     let mut track = bgm_override.unwrap_or(BgmTrack::Rival);
     let mut bgm = BgmPlayer::start(track, muted);
     let _guard = NetGuard::enter();
     let mut out = io::stdout();
     let mut gfx = PvpGfx::new();
-    let title = format!("LAN PvP [{}] | {}v{}", if is_host { "HOST" } else { "GUEST" }, host_team.len(), guest_team.len());
+    let title = format!("{} PvP [{}] {}v{}", mode_tag, if is_host { "HOST" } else { "GUEST" }, host_team.len(), guest_team.len());
 
     let mut won = false;
     let mut end_reason = String::from("Match ended.");
@@ -1654,9 +1962,9 @@ fn run_pvp_session(
         }
 
         let Some((local_a, remote_a)) = (if is_host {
-            choose_and_sync_actions(&mut out, &mut gfx, &mut stream, &rx, &host_team, h_act, &guest_team, g_act, field.host, field.guest, &title, field, turn, &mut logs, &mut chats, &mut bgm, &mut track)
+            choose_and_sync_actions(&mut out, &mut gfx, &mut link, &host_team, h_act, &guest_team, g_act, field.host, field.guest, &title, field, turn, &mut logs, &mut chats, &mut bgm, &mut track)
         } else {
-            choose_and_sync_actions(&mut out, &mut gfx, &mut stream, &rx, &guest_team, g_act, &host_team, h_act, field.guest, field.host, &title, field, turn, &mut logs, &mut chats, &mut bgm, &mut track)
+            choose_and_sync_actions(&mut out, &mut gfx, &mut link, &guest_team, g_act, &host_team, h_act, field.guest, field.host, &title, field, turn, &mut logs, &mut chats, &mut bgm, &mut track)
         }) else {
             won = true;
             end_reason = "Opponent disconnected — Victory by default!".into();
@@ -1674,7 +1982,6 @@ fn run_pvp_session(
         let cur_muted = bgm.is_muted();
         let bgm_lbl = if cur_muted { "OFF" } else { track.name() };
 
-        // Handle Terastallization activations cleanly (Host then Guest)
         if let NetAction::Move { tera: true, .. } = host_a {
             if !host_team[h_act].terastallized {
                 host_team[h_act].terastallized = true;
@@ -1683,7 +1990,7 @@ fn run_pvp_session(
                 let msg = format!("★ {} TERASTALLIZED into {}! ★", host_team[h_act].name, host_team[h_act].tera_type);
                 push_log(&mut logs, msg.clone(), (255, 130, 235));
                 let (mt, mi, ot, oi, ms, os) = if is_host { (&host_team, h_act, &guest_team, g_act, field.host, field.guest) } else { (&guest_team, g_act, &host_team, h_act, field.guest, field.host) };
-                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &msg, (255, 130, 235), bgm_lbl, Pose::default(), Pose::default(), 0, 560);
+                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &msg, (255, 130, 235), bgm_lbl, Pose::default(), Pose::default(), 0, 540);
             }
         }
         if let NetAction::Move { tera: true, .. } = guest_a {
@@ -1694,11 +2001,10 @@ fn run_pvp_session(
                 let msg = format!("★ {} TERASTALLIZED into {}! ★", guest_team[g_act].name, guest_team[g_act].tera_type);
                 push_log(&mut logs, msg.clone(), (255, 130, 235));
                 let (mt, mi, ot, oi, ms, os) = if is_host { (&host_team, h_act, &guest_team, g_act, field.host, field.guest) } else { (&guest_team, g_act, &host_team, h_act, field.guest, field.host) };
-                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &msg, (255, 130, 235), bgm_lbl, Pose::default(), Pose::default(), 0, 560);
+                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &msg, (255, 130, 235), bgm_lbl, Pose::default(), Pose::default(), 0, 540);
             }
         }
 
-        // Switches resolve before attacks (Host then Guest)
         if let NetAction::Switch(ni) = host_a {
             if host_team[h_act].ability_is("regenerator") && host_team[h_act].hp > 0 {
                 let h = host_team[h_act].max_hp / 3;
@@ -1711,7 +2017,7 @@ fn run_pvp_session(
             if let Some(hm) = apply_entry_hazards(&mut host_team[h_act], &mut field.host) { push_log(&mut logs, hm, (255, 120, 100)); }
             if let Some(am) = apply_entry_abilities(&mut host_team[h_act], &mut guest_team[g_act], &mut field) { push_log(&mut logs, am, (110, 235, 255)); }
             let (mt, mi, ot, oi, ms, os) = if is_host { (&host_team, h_act, &guest_team, g_act, field.host, field.guest) } else { (&guest_team, g_act, &host_team, h_act, field.guest, field.host) };
-            pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &msg, host_team[h_act].color, bgm_lbl, Pose::default(), Pose::default(), 0, 520);
+            pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &msg, host_team[h_act].color, bgm_lbl, Pose::default(), Pose::default(), 0, 500);
         }
         if let NetAction::Switch(ni) = guest_a {
             if guest_team[g_act].ability_is("regenerator") && guest_team[g_act].hp > 0 {
@@ -1725,10 +2031,9 @@ fn run_pvp_session(
             if let Some(hm) = apply_entry_hazards(&mut guest_team[g_act], &mut field.guest) { push_log(&mut logs, hm, (255, 120, 100)); }
             if let Some(am) = apply_entry_abilities(&mut guest_team[g_act], &mut host_team[h_act], &mut field) { push_log(&mut logs, am, (110, 235, 255)); }
             let (mt, mi, ot, oi, ms, os) = if is_host { (&host_team, h_act, &guest_team, g_act, field.host, field.guest) } else { (&guest_team, g_act, &host_team, h_act, field.guest, field.host) };
-            pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &msg, guest_team[g_act].color, bgm_lbl, Pose::default(), Pose::default(), 0, 520);
+            pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &msg, guest_team[g_act].color, bgm_lbl, Pose::default(), Pose::default(), 0, 500);
         }
 
-        // Build ordered attack list in canonical (host, guest) sync
         let mut order: Vec<(bool, usize)> = Vec::new();
         match (host_a, guest_a) {
             (NetAction::Move { slot: hs, .. }, NetAction::Move { slot: gs, .. }) => {
@@ -1766,7 +2071,7 @@ fn run_pvp_session(
                 play_sfx(SfxKind::Status, cur_muted);
                 push_log(&mut logs, msg.clone(), (255, 215, 70));
                 let (mt, mi, ot, oi, ms, os) = if is_host { (&host_team, h_act, &guest_team, g_act, field.host, field.guest) } else { (&guest_team, g_act, &host_team, h_act, field.guest, field.host) };
-                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &msg, (255, 215, 70), bgm_lbl, Pose::default(), Pose::default(), 0, 560);
+                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &msg, (255, 215, 70), bgm_lbl, Pose::default(), Pose::default(), 0, 520);
                 continue;
             }
 
@@ -1780,11 +2085,10 @@ fn run_pvp_session(
                 (atk.moves[s].clone(), atk.name.clone(), atk.color)
             };
 
-            // Lunge visual
             {
                 let (mt, mi, ot, oi, ms, os) = if is_host { (&host_team, h_act, &guest_team, g_act, field.host, field.guest) } else { (&guest_team, g_act, &host_team, h_act, field.guest, field.host) };
                 let (p1, p2) = if local_attacks { (Pose { shift: 3, ..Pose::default() }, Pose::default()) } else { (Pose::default(), Pose { shift: 3, ..Pose::default() }) };
-                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &format!("✦ {} used {}! ✦", atk_name, mv.name), type_rgb(&mv.mtype), bgm_lbl, p1, p2, 0, 320);
+                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &format!("✦ {} used {}! ✦", atk_name, mv.name), type_rgb(&mv.mtype), bgm_lbl, p1, p2, 0, 300);
             }
 
             let nl = mv.name.to_lowercase();
@@ -1794,7 +2098,7 @@ fn run_pvp_session(
                 let msg = format!("{} protected itself!", atk_name);
                 push_log(&mut logs, msg.clone(), (110, 235, 255));
                 let (mt, mi, ot, oi, ms, os) = if is_host { (&host_team, h_act, &guest_team, g_act, field.host, field.guest) } else { (&guest_team, g_act, &host_team, h_act, field.guest, field.host) };
-                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &msg, (110, 235, 255), bgm_lbl, Pose::default(), Pose::default(), 0, 480);
+                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &msg, (110, 235, 255), bgm_lbl, Pose::default(), Pose::default(), 0, 460);
                 continue;
             }
             if !mv.target_self && (if host_attacks { guest_team[g_act].protected } else { host_team[h_act].protected }) {
@@ -1803,7 +2107,7 @@ fn run_pvp_session(
                 let msg = format!("{} blocked {} with Protect!", dn, mv.name);
                 push_log(&mut logs, msg.clone(), (110, 235, 255));
                 let (mt, mi, ot, oi, ms, os) = if is_host { (&host_team, h_act, &guest_team, g_act, field.host, field.guest) } else { (&guest_team, g_act, &host_team, h_act, field.guest, field.host) };
-                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &msg, (110, 235, 255), bgm_lbl, Pose::default(), Pose::default(), 0, 500);
+                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &msg, (110, 235, 255), bgm_lbl, Pose::default(), Pose::default(), 0, 480);
                 continue;
             }
             if !mv.target_self && ((r % 100) as i32) >= mv.accuracy {
@@ -1811,7 +2115,7 @@ fn run_pvp_session(
                 let msg = format!("{} used {} — MISSED!", atk_name, mv.name);
                 push_log(&mut logs, msg.clone(), (200, 200, 215));
                 let (mt, mi, ot, oi, ms, os) = if is_host { (&host_team, h_act, &guest_team, g_act, field.host, field.guest) } else { (&guest_team, g_act, &host_team, h_act, field.guest, field.host) };
-                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &msg, (200, 200, 215), bgm_lbl, Pose::default(), Pose::default(), 0, 500);
+                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &msg, (200, 200, 215), bgm_lbl, Pose::default(), Pose::default(), 0, 480);
                 continue;
             }
 
@@ -1862,7 +2166,7 @@ fn run_pvp_session(
                 play_sfx(sfx, cur_muted);
                 push_log(&mut logs, msg.clone(), atk_col);
                 let (mt, mi, ot, oi, ms, os) = if is_host { (&host_team, h_act, &guest_team, g_act, field.host, field.guest) } else { (&guest_team, g_act, &host_team, h_act, field.guest, field.host) };
-                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &msg, atk_col, bgm_lbl, Pose::default(), Pose::default(), 0, 560);
+                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &msg, atk_col, bgm_lbl, Pose::default(), Pose::default(), 0, 520);
                 continue;
             }
 
@@ -1882,7 +2186,7 @@ fn run_pvp_session(
                 let msg = format!("{}'s {} negated {}!", def.name, abn, mv.name);
                 push_log(&mut logs, msg.clone(), (110, 235, 255));
                 let (mt, mi, ot, oi, ms, os) = if is_host { (&host_team, h_act, &guest_team, g_act, field.host, field.guest) } else { (&guest_team, g_act, &host_team, h_act, field.guest, field.host) };
-                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &msg, (110, 235, 255), bgm_lbl, Pose::default(), Pose::default(), 0, 560);
+                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &msg, (110, 235, 255), bgm_lbl, Pose::default(), Pose::default(), 0, 520);
                 continue;
             }
             if eff == 0.0 {
@@ -1890,7 +2194,7 @@ fn run_pvp_session(
                 let msg = format!("{} used {} — Immune!", atk_name, mv.name);
                 push_log(&mut logs, msg.clone(), (180, 185, 200));
                 let (mt, mi, ot, oi, ms, os) = if is_host { (&host_team, h_act, &guest_team, g_act, field.host, field.guest) } else { (&guest_team, g_act, &host_team, h_act, field.guest, field.host) };
-                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &msg, (180, 185, 200), bgm_lbl, Pose::default(), Pose::default(), 0, 540);
+                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &msg, (180, 185, 200), bgm_lbl, Pose::default(), Pose::default(), 0, 500);
                 continue;
             }
 
@@ -1957,14 +2261,13 @@ fn run_pvp_session(
                 } else {
                     (Pose { hide: bi == 0, flash: bi == 1, ..Pose::default() }, Pose::default())
                 };
-                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &logs, &chats, &msg, col, bgm_lbl, p1, p2, sdx, 120);
+                pvp_pause(&mut out, &mut gfx, mt, mi, ot, oi, ms, os, &title, field, &link.metrics, &logs, &chats, &msg, col, bgm_lbl, p1, p2, sdx, 115);
             }
             if !local_attacks && mt[mi].hp > 0 && mt[mi].hp * 4 <= mt[mi].max_hp {
                 play_sfx(SfxKind::LowHp, cur_muted);
             }
         }
 
-        // End of turn effects in canonical (Host then Guest) order
         host_team[h_act].protected = false;
         guest_team[g_act].protected = false;
         for h_side in [true, false] {
@@ -2002,9 +2305,9 @@ fn run_pvp_session(
             play_sfx(SfxKind::Faint, cur_muted);
             let (need_l, need_r) = if is_host { (need_h, need_g) } else { (need_g, need_h) };
             let Some((l_sw, r_sw)) = (if is_host {
-                sync_forced_switch(&mut out, &mut gfx, &mut stream, &rx, &host_team, h_act, &guest_team, g_act, field.host, field.guest, &title, field, &mut logs, &mut chats, need_l, need_r, track, cur_muted)
+                sync_forced_switch(&mut out, &mut gfx, &mut link, &host_team, h_act, &guest_team, g_act, field.host, field.guest, &title, field, &mut logs, &mut chats, need_l, need_r, track, cur_muted)
             } else {
-                sync_forced_switch(&mut out, &mut gfx, &mut stream, &rx, &guest_team, g_act, &host_team, h_act, field.guest, field.host, &title, field, &mut logs, &mut chats, need_l, need_r, track, cur_muted)
+                sync_forced_switch(&mut out, &mut gfx, &mut link, &guest_team, g_act, &host_team, h_act, field.guest, field.host, &title, field, &mut logs, &mut chats, need_l, need_r, track, cur_muted)
             }) else {
                 won = true;
                 end_reason = "Opponent disconnected!".into();
@@ -2028,91 +2331,124 @@ fn run_pvp_session(
     bgm.stop();
     if won { play_victory_fanfare(final_muted); } else { play_defeat_dirge(final_muted); }
     let (my_n, op_n) = if is_host { (&host_team[h_act].name, &guest_team[g_act].name) } else { (&guest_team[g_act].name, &host_team[h_act].name) };
-    show_pvp_celebration(&mut out, won, my_n, op_n, &stats, &end_reason);
+    show_pvp_celebration(&mut out, won, my_n, op_n, &stats, &link.metrics, &end_reason);
+    link.close();
     drop(_guard);
 }
 
-pub fn run_host_mode(team_spec: Option<&str>, port_opt: Option<u16>, muted: bool, shiny: bool, bgm_override: Option<BgmTrack>) {
-    let port = port_opt.unwrap_or(DEFAULT_PORT);
+pub fn run_host_mode(team_spec: Option<&str>, lan_only: bool, port_opt: Option<u16>, muted: bool, shiny: bool, bgm_override: Option<BgmTrack>) {
     let specs = load_local_specs(team_spec, shiny);
-
     let pb = ProgressBar::new_spinner();
-    pb.set_style(ProgressStyle::default_spinner().template("{spinner:.magenta} Preparing your LAN PvP squad...").unwrap());
+    pb.set_style(ProgressStyle::default_spinner().template("{spinner:.magenta} Preparing your PvP squad...").unwrap());
     pb.enable_steady_tick(Duration::from_millis(80));
     let host_team = build_squad_from_specs(&specs, true, shiny);
     pb.finish_and_clear();
-    if host_team.is_empty() { eprintln!("  {}", "Could not load your LAN PvP squad.".red().bold()); return; }
+    if host_team.is_empty() { eprintln!("  {}", "Could not load your PvP squad.".red().bold()); return; }
 
-    let bind_addr = format!("0.0.0.0:{}", port);
-    let Ok(listener) = TcpListener::bind(&bind_addr) else {
-        eprintln!("  {}", format!("Could not bind port {}. Is another instance hosting?", port).red().bold());
-        return;
-    };
-    let _ = listener.set_nonblocking(true);
-    let local_ip = detect_local_ip();
     let roster: Vec<String> = host_team.iter().map(|f| f.name.clone()).collect();
-
-    println!("\n  {}", "★  POKEFACT ZERO-SERVER LAN PvP LOBBY (HOST)  ★".bright_magenta().bold());
-    println!("  {}", "────────────────────────────────────────────────────────────".dimmed());
-    println!("  Your Squad  : {}", roster.join(" | ").bright_cyan().bold());
-    println!("  Join Command: {}", format!("pokefact --join {}:{}", local_ip, port).bright_yellow().bold());
-    if port == DEFAULT_PORT {
-        println!("  Short Form  : {}", format!("pokefact --join {}", local_ip).bright_green().bold());
-    }
-    println!("  Waiting for challenger on Wi-Fi/LAN... (Press Ctrl+C to cancel)\n");
-
-    let mut stream = loop {
-        match listener.accept() {
-            Ok((s, addr)) => {
-                println!("  {}", format!("✦ Challenger connected from {}! Syncing squads...", addr).bright_green().bold());
-                break s;
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(80));
-            }
-            Err(e) => {
-                eprintln!("  Accept error: {}", e);
-                return;
-            }
-        }
-    };
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_nodelay(true);
-
     let seed = rand_seed();
     let wire_team: Vec<Value> = host_team.iter().map(|f| f.to_wire_spec()).collect();
-    if !send_packet(&mut stream, &json!({"type": "hello", "seed": seed, "team": wire_team})) {
-        eprintln!("  {}", "Failed to send handshake to challenger.".red());
+
+    if lan_only {
+        let port = port_opt.unwrap_or(DEFAULT_PORT);
+        let Ok(listener) = TcpListener::bind(format!("0.0.0.0:{}", port)) else {
+            eprintln!("  {}", format!("Could not bind port {}.", port).red().bold());
+            return;
+        };
+        let _ = listener.set_nonblocking(true);
+        let local_ip = detect_local_ip();
+        println!("\n  {}", "★  POKEFACT DIRECT LAN PvP LOBBY (HOST)  ★".bright_magenta().bold());
+        println!("  {}", "────────────────────────────────────────────────────────────".dimmed());
+        println!("  Your Squad  : {}", roster.join(" | ").bright_cyan().bold());
+        println!("  Join Command: {}", format!("pokefact --join {}:{}", local_ip, port).bright_yellow().bold());
+        if port == DEFAULT_PORT {
+            println!("  Short Form  : {}", format!("pokefact --join {}", local_ip).bright_green().bold());
+        }
+        println!("  Waiting for challenger on local Wi-Fi... (Ctrl+C to cancel)\n");
+
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, addr)) => {
+                    println!("  {}", format!("✦ Challenger connected from {}! Syncing squads...", addr).bright_green().bold());
+                    break s;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(80)),
+                Err(e) => { eprintln!("  Accept error: {}", e); return; }
+            }
+        };
+        let Some(mut link) = NetLink::from_lan(stream, format!("{}:{}", local_ip, port)) else { return; };
+        if !link.send(json!({"type": "hello", "seed": seed, "team": wire_team})) {
+            eprintln!("  {}", "Failed to send handshake.".red());
+            return;
+        }
+        let start = Instant::now();
+        let opp_specs = loop {
+            if start.elapsed() > Duration::from_secs(20) {
+                eprintln!("  {}", "Timed out waiting for challenger's squad.".red());
+                return;
+            }
+            if let Some(pkt) = link.poll_packet() {
+                if let Some(arr) = pkt["team"].as_array() {
+                    break wire_specs_to_custom(arr);
+                }
+            }
+            thread::sleep(Duration::from_millis(30));
+        };
+        let pb2 = ProgressBar::new_spinner();
+        pb2.set_style(ProgressStyle::default_spinner().template("{spinner:.cyan} Loading challenger's squad & sprites...").unwrap());
+        pb2.enable_steady_tick(Duration::from_millis(80));
+        let guest_team = build_squad_from_specs(&opp_specs, false, false);
+        pb2.finish_and_clear();
+        if guest_team.is_empty() { eprintln!("  {}", "Could not load challenger's squad.".red()); return; }
+        run_pvp_session(link, true, seed, host_team, guest_team, muted, bgm_override);
         return;
     }
 
-    let Ok(clone_s) = stream.try_clone() else { return; };
-    let rx = spawn_reader(clone_s);
-    let Ok(pkt) = rx.recv_timeout(Duration::from_secs(20)) else {
-        eprintln!("  {}", "Timed out waiting for challenger's squad.".red());
-        return;
+    let room_code = generate_room_code();
+    let mut link = NetLink::from_relay(&room_code, "host");
+    println!("\n  {}", "★  POKEFACT WORLDWIDE PvP LOBBY (GLOBAL RELAY)  ★".bright_magenta().bold());
+    println!("  {}", "────────────────────────────────────────────────────────────".dimmed());
+    println!("  Your Squad  : {}", roster.join(" | ").bright_cyan().bold());
+    println!("  Room Code   : {}", room_code.bright_yellow().bold());
+    println!("  Join From ANY Network (5G / Wi-Fi / Worldwide):");
+    println!("    {}", format!("pokefact --join {}", room_code).bright_green().bold());
+    println!("  (Tip: use `pokefact --host --lan` for direct same-Wi-Fi TCP)");
+    println!("  Waiting for challenger anywhere on Earth... (Ctrl+C to cancel)\n");
+
+    let opp_specs = loop {
+        if let Some(pkt) = link.poll_packet() {
+            match pkt["type"].as_str().unwrap_or("") {
+                "join" | "hello" => {
+                    if let Some(arr) = pkt["team"].as_array() {
+                        println!("  {}", "✦ Worldwide challenger joined! Exchanging squads & measuring ping...".bright_green().bold());
+                        let _ = link.send(json!({"type": "hello", "seed": seed, "team": wire_team}));
+                        break wire_specs_to_custom(arr);
+                    }
+                }
+                "disconnect" => {
+                    eprintln!("  {}", "Relay connection lost. Check internet connectivity.".red());
+                    return;
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(40));
     };
-    let Some(arr) = pkt["team"].as_array() else {
-        eprintln!("  {}", "Invalid challenger handshake.".red());
-        return;
-    };
-    let opp_specs = wire_specs_to_custom(arr);
+
     let pb2 = ProgressBar::new_spinner();
-    pb2.set_style(ProgressStyle::default_spinner().template("{spinner:.cyan} Loading challenger's squad & sprites...").unwrap());
+    pb2.set_style(ProgressStyle::default_spinner().template("{spinner:.cyan} Loading rival's squad & sprites...").unwrap());
     pb2.enable_steady_tick(Duration::from_millis(80));
     let guest_team = build_squad_from_specs(&opp_specs, false, false);
     pb2.finish_and_clear();
-    if guest_team.is_empty() { eprintln!("  {}", "Could not load challenger's squad.".red()); return; }
+    if guest_team.is_empty() { eprintln!("  {}", "Could not load rival's squad.".red()); return; }
 
-    run_pvp_session(stream, rx, true, seed, host_team, guest_team, muted, bgm_override);
+    run_pvp_session(link, true, seed, host_team, guest_team, muted, bgm_override);
 }
 
 pub fn run_join_mode(target: &str, team_spec: Option<&str>, muted: bool, shiny: bool, bgm_override: Option<BgmTrack>) {
-    let addr = if target.contains(':') { target.trim().to_string() } else { format!("{}:{}", target.trim(), DEFAULT_PORT) };
     let specs = load_local_specs(team_spec, shiny);
-
     let pb = ProgressBar::new_spinner();
-    pb.set_style(ProgressStyle::default_spinner().template("{spinner:.cyan} Preparing squad & connecting to LAN host...").unwrap());
+    pb.set_style(ProgressStyle::default_spinner().template("{spinner:.cyan} Preparing squad & connecting to rival...").unwrap());
     pb.enable_steady_tick(Duration::from_millis(80));
     let guest_team = build_squad_from_specs(&specs, true, shiny);
     if guest_team.is_empty() {
@@ -2120,37 +2456,74 @@ pub fn run_join_mode(target: &str, team_spec: Option<&str>, muted: bool, shiny: 
         eprintln!("  {}", "Could not load your squad.".red().bold());
         return;
     }
-
-    let Ok(mut stream) = TcpStream::connect(&addr) else {
-        pb.finish_and_clear();
-        eprintln!("  {}", format!("Could not connect to {}. Check IP, Wi-Fi, and Windows Firewall!", addr).red().bold());
-        return;
-    };
-    let _ = stream.set_nodelay(true);
     let wire_team: Vec<Value> = guest_team.iter().map(|f| f.to_wire_spec()).collect();
-    if !send_packet(&mut stream, &json!({"type": "hello", "team": wire_team})) {
+
+    if looks_like_lan_addr(target) {
+        let addr = if target.contains(':') { target.trim().to_string() } else { format!("{}:{}", target.trim(), DEFAULT_PORT) };
+        let Ok(stream) = TcpStream::connect(&addr) else {
+            pb.finish_and_clear();
+            eprintln!("  {}", format!("Could not connect to {}. Check IP/Wi-Fi or use a Global Room Code!", addr).red().bold());
+            return;
+        };
+        let Some(mut link) = NetLink::from_lan(stream, addr) else { pb.finish_and_clear(); return; };
+        if !link.send(json!({"type": "hello", "team": wire_team})) {
+            pb.finish_and_clear();
+            eprintln!("  {}", "Failed to send squad to host.".red());
+            return;
+        }
+        let start = Instant::now();
+        let (seed, opp_specs) = loop {
+            if start.elapsed() > Duration::from_secs(20) {
+                pb.finish_and_clear();
+                eprintln!("  {}", "Timed out waiting for host handshake.".red());
+                return;
+            }
+            if let Some(pkt) = link.poll_packet() {
+                if let Some(arr) = pkt["team"].as_array() {
+                    break (pkt["seed"].as_u64().unwrap_or(1337) as u32, wire_specs_to_custom(arr));
+                }
+            }
+            thread::sleep(Duration::from_millis(30));
+        };
+        let host_team = build_squad_from_specs(&opp_specs, false, false);
         pb.finish_and_clear();
-        eprintln!("  {}", "Failed to send squad to host.".red());
+        if host_team.is_empty() { eprintln!("  {}", "Could not load host's squad.".red()); return; }
+        run_pvp_session(link, false, seed, host_team, guest_team, muted, bgm_override);
         return;
     }
 
-    let Ok(clone_s) = stream.try_clone() else { pb.finish_and_clear(); return; };
-    let rx = spawn_reader(clone_s);
-    let Ok(pkt) = rx.recv_timeout(Duration::from_secs(20)) else {
-        pb.finish_and_clear();
-        eprintln!("  {}", "Timed out waiting for host handshake.".red());
-        return;
+    let room_code = target.trim().to_uppercase();
+    let mut link = NetLink::from_relay(&room_code, "guest");
+    let start = Instant::now();
+    let mut last_join = Instant::now() - Duration::from_secs(10);
+
+    let (seed, opp_specs) = loop {
+        if start.elapsed() > Duration::from_secs(35) {
+            pb.finish_and_clear();
+            eprintln!("  {}", format!("Timed out joining Room '{}'. Verify the host is open!", room_code).red().bold());
+            return;
+        }
+        if last_join.elapsed() >= Duration::from_secs(3) {
+            last_join = Instant::now();
+            let _ = link.send(json!({"type": "join", "team": wire_team}));
+        }
+        if let Some(pkt) = link.poll_packet() {
+            if pkt["type"].as_str() == Some("hello") {
+                if let Some(arr) = pkt["team"].as_array() {
+                    break (pkt["seed"].as_u64().unwrap_or(1337) as u32, wire_specs_to_custom(arr));
+                }
+            } else if pkt["type"].as_str() == Some("disconnect") {
+                pb.finish_and_clear();
+                eprintln!("  {}", "Global relay connection failed.".red());
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(40));
     };
-    let seed = pkt["seed"].as_u64().unwrap_or(1337) as u32;
-    let Some(arr) = pkt["team"].as_array() else {
-        pb.finish_and_clear();
-        eprintln!("  {}", "Invalid host handshake.".red());
-        return;
-    };
-    let opp_specs = wire_specs_to_custom(arr);
+
     let host_team = build_squad_from_specs(&opp_specs, false, false);
     pb.finish_and_clear();
     if host_team.is_empty() { eprintln!("  {}", "Could not load host's squad.".red()); return; }
 
-    run_pvp_session(stream, rx, false, seed, host_team, guest_team, muted, bgm_override);
+    run_pvp_session(link, false, seed, host_team, guest_team, muted, bgm_override);
 }
