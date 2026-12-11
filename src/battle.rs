@@ -54,6 +54,17 @@ pub struct BattleMove {
     pub stat_changes: Vec<(String, i32)>,
 }
 
+const COMP_AI_POOL: &[&str] = &[
+    "garchomp", "dragapult", "tyranitar", "scizor", "metagross", "volcarona",
+    "greninja", "cinderace", "rillaboom", "kingambit", "baxcalibur", "annihilape",
+    "ceruledge", "gardevoir", "gallade", "salamence", "dragonite", "lucario",
+    "gengar", "gyarados", "milotic", "snorlax", "togekiss", "weavile",
+    "excadrill", "ferrothorn", "corviknight", "mimikyu", "haxorus", "chandelure",
+    "gliscor", "toxapex", "blaziken", "swampert", "sceptile", "infernape",
+    "empoleon", "hydreigon", "kommo-o", "grimmsnarl", "alakazam", "machamp",
+    "arcanine", "lapras", "espeon", "umbreon", "charizard-mega-x", "mewtwo",
+];
+
 const STAPLE_SLUGS: &[&str] = &[
     "flare-blitz", "v-create", "pyro-ball", "sacred-fire", "fire-punch", "flamethrower", "fire-blast", "overheat", "heat-wave", "will-o-wisp",
     "wave-crash", "liquidation", "waterfall", "surging-strikes", "aqua-jet", "origin-pulse", "hydro-pump", "surf", "scald",
@@ -2148,7 +2159,7 @@ pub fn run_replay_mode(id_opt: Option<&str>) {
     let reps: Vec<Value> = fs::read_to_string(home_file(".pokefact_replays.json")).ok()
         .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()).unwrap_or_default();
     if reps.is_empty() {
-        println!("\n  No saved replays yet. Complete any --battle, --tower, or --champion match first!\n");
+        println!("\n  No saved replays yet. Complete any --battle, --3v3, --tower, or --champion match first!\n");
         return;
     }
     if id_opt.is_none() {
@@ -2205,7 +2216,7 @@ pub fn show_history() {
     let hist: Vec<Value> = fs::read_to_string(home_file(".pokefact_history.json")).ok().and_then(|c| serde_json::from_str::<Vec<Value>>(&c).ok()).unwrap_or_default();
     println!("\n  {}", "RECENT PRO BATTLE LOG".bright_cyan().bold());
     println!("  {}", "──────────────────────────────────────────────────────────".dimmed());
-    if hist.is_empty() { println!("  No battles recorded yet. Run `pokefact --battle gengar` to start!\n"); return; }
+    if hist.is_empty() { println!("  No battles recorded yet. Run `pokefact --battle gengar` or `pokefact --3v3` to start!\n"); return; }
     for (i, item) in hist.iter().rev().take(20).enumerate() {
         let res = item["result"].as_str().unwrap_or("?");
         let rc = if res == "WIN" { res.green().bold() } else { res.red().bold() };
@@ -2396,10 +2407,10 @@ fn run_interactive_duel(
                     PlayerAction::HyperPotion => { bag.hyper_potions -= 1; let h = (team[*active].max_hp / 2).max(50); team[*active].hp = (team[*active].hp + h).min(team[*active].max_hp); (format!("Hyper Potion +{} HP!", h), (90, 235, 115), SfxKind::Heal) }
                     PlayerAction::MaxPotion => { bag.max_potions -= 1; team[*active].hp = team[*active].max_hp; (format!("Max Potion fully healed {}!", team[*active].name), (80, 240, 255), SfxKind::Heal) }
                     PlayerAction::FullRestore => { bag.full_restores -= 1; team[*active].hp = team[*active].max_hp; team[*active].status = Status::None; (format!("Full Restore cured {}!", team[*active].name), (80, 240, 255), SfxKind::Heal) }
-                    PlayerAction::MaxElixir => { bag.max_elixirs -= 1; for m in &mut team[*active].moves { m.pp = m.max_pp; } for l in team[*active].move_pages.values_mut() { for m in l { m.pp = m.max_pp; } } (format!("Max Elixir restored ALL PP!"), (255, 145, 235), SfxKind::Heal) }
-                    PlayerAction::XAttack => { bag.x_attacks -= 1; team[*active].stages[0] = (team[*active].stages[0] + 2).clamp(-6, 6); (format!("X-Attack (+2 Atk)!"), (255, 155, 85), SfxKind::StatUp) }
-                    PlayerAction::XSpAtk => { bag.x_sp_atks -= 1; team[*active].stages[2] = (team[*active].stages[2] + 2).clamp(-6, 6); (format!("X-Sp.Atk (+2 SpA)!"), (195, 130, 255), SfxKind::StatUp) }
-                    PlayerAction::XSpeed => { bag.x_speeds -= 1; team[*active].stages[4] = (team[*active].stages[4] + 2).clamp(-6, 6); (format!("X-Speed (+2 Spe)!"), (255, 215, 70), SfxKind::StatUp) }
+                    PlayerAction::MaxElixir => { bag.max_elixirs -= 1; for m in &mut team[*active].moves { m.pp = m.max_pp; } for l in team[*active].move_pages.values_mut() { for m in l { m.pp = m.max_pp; } } ("Max Elixir restored ALL PP!".into(), (255, 145, 235), SfxKind::Heal) }
+                    PlayerAction::XAttack => { bag.x_attacks -= 1; team[*active].stages[0] = (team[*active].stages[0] + 2).clamp(-6, 6); ("X-Attack (+2 Atk)!".into(), (255, 155, 85), SfxKind::StatUp) }
+                    PlayerAction::XSpAtk => { bag.x_sp_atks -= 1; team[*active].stages[2] = (team[*active].stages[2] + 2).clamp(-6, 6); ("X-Sp.Atk (+2 SpA)!".into(), (195, 130, 255), SfxKind::StatUp) }
+                    PlayerAction::XSpeed => { bag.x_speeds -= 1; team[*active].stages[4] = (team[*active].stages[4] + 2).clamp(-6, 6); ("X-Speed (+2 Spe)!".into(), (255, 215, 70), SfxKind::StatUp) }
                     PlayerAction::Revive => {
                         bag.revives -= 1;
                         if let Some(f) = team.iter_mut().find(|m| m.hp <= 0) { f.hp = f.max_hp / 2; f.status = Status::None; (format!("Revived {}!", f.name), (90, 245, 130), SfxKind::Heal) }
@@ -2545,18 +2556,39 @@ fn run_interactive_duel(
     }
 }
 
+fn random_comp_specs(count: usize, exclude: &HashSet<String>) -> Vec<CustomMonSpec> {
+    let mut seed = rand_seed();
+    let mut picked: Vec<CustomMonSpec> = Vec::with_capacity(count);
+    let mut used = exclude.clone();
+    let mut guard = 0usize;
+    while picked.len() < count && guard < 120 {
+        guard += 1;
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let slug = COMP_AI_POOL[((seed >> 16) as usize) % COMP_AI_POOL.len()];
+        if used.insert(slug.to_string()) {
+            let is_sh = (seed >> 8) % 25 == 0;
+            picked.push(CustomMonSpec {
+                slug: slug.to_string(), nickname: None, item: None, ability: None,
+                nature: None, tera_type: None, shiny: is_sh, moves: vec![],
+            });
+        }
+    }
+    picked
+}
+
 fn load_player_squad(spec: Option<&str>, max_len: usize, fallback: &[&str], shiny: bool) -> Vec<Fighter> {
-    let custom_specs: Vec<CustomMonSpec> = match spec {
+    let mut specs: Vec<CustomMonSpec> = match spec {
         Some(s) if s.trim().eq_ignore_ascii_case("--team") => load_saved_team(None).unwrap_or_default(),
         Some(s) if s.trim().to_lowercase().starts_with("team:") => load_saved_team(Some(&s.trim()[5..])).unwrap_or_default(),
         Some(s) if s.trim().eq_ignore_ascii_case("--box") => load_box_names().into_iter().take(max_len).map(|slug| CustomMonSpec { slug, nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny, moves: vec![] }).collect(),
         Some(s) => s.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).take(max_len).map(|slug| CustomMonSpec { slug: slug.to_string(), nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny, moves: vec![] }).collect(),
-        None => vec![],
+        None => load_saved_team(None).unwrap_or_default(),
     };
-    let mut specs = custom_specs;
     for &fb in fallback {
         if specs.len() >= max_len.min(fallback.len()) { break; }
-        specs.push(CustomMonSpec { slug: fb.to_string(), nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny, moves: vec![] });
+        if !specs.iter().any(|x| x.slug.eq_ignore_ascii_case(fb)) {
+            specs.push(CustomMonSpec { slug: fb.to_string(), nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny, moves: vec![] });
+        }
     }
     specs.truncate(max_len);
 
@@ -2569,7 +2601,154 @@ fn load_player_squad(spec: Option<&str>, max_len: usize, fallback: &[&str], shin
     })
 }
 
+fn load_enemy_squad(spec: Option<&str>, target_len: usize, exclude: &HashSet<String>, stat_mult: f32) -> Vec<Fighter> {
+    let mut specs: Vec<CustomMonSpec> = match spec {
+        Some(s) if s.trim().eq_ignore_ascii_case("--team") => load_saved_team(None).unwrap_or_default(),
+        Some(s) if s.trim().to_lowercase().starts_with("team:") => load_saved_team(Some(&s.trim()[5..])).unwrap_or_default(),
+        Some(s) if s.trim().eq_ignore_ascii_case("--box") => load_box_names().into_iter().take(target_len).map(|slug| CustomMonSpec { slug, nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny: false, moves: vec![] }).collect(),
+        Some(s) => s.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).take(6).map(|slug| CustomMonSpec { slug: slug.to_string(), nickname: None, item: None, ability: None, nature: None, tera_type: None, shiny: false, moves: vec![] }).collect(),
+        None => vec![],
+    };
+    if specs.len() < target_len {
+        let mut ex = exclude.clone();
+        for sp in &specs { ex.insert(sp.slug.to_lowercase()); }
+        let extra = random_comp_specs(target_len - specs.len(), &ex);
+        specs.extend(extra);
+    }
+    specs.truncate(target_len.max(specs.len()).min(6));
+
+    thread::scope(|s| {
+        let hs: Vec<_> = specs.iter().map(|sp| {
+            let sp = sp.clone();
+            s.spawn(move || fetch_pokemon(&sp.slug, false).map(|d| Fighter::build(d, false, sp.shiny, stat_mult, Some(&sp))))
+        }).collect();
+        hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    })
+}
+
+fn is_multi_spec(opt: Option<&str>) -> bool {
+    opt.map(|s| {
+        let t = s.trim().to_lowercase();
+        t.contains(',') || t == "--team" || t.starts_with("team:")
+    }).unwrap_or(false)
+}
+
+#[allow(dead_code)]
+pub fn run_3v3_mode(p1_spec: Option<&str>, p2_spec: Option<&str>, muted: bool, shiny: bool, bgm_override: Option<BgmTrack>) {
+    let is_ranked = p2_spec.is_none();
+    let pb = ProgressBar::new_spinner();
+    pb.set_style(ProgressStyle::default_spinner().template("{spinner:.cyan} Assembling Custom 3v3 Pro Arena & Squads...").unwrap());
+    pb.enable_steady_tick(Duration::from_millis(80));
+
+    let mut team = load_player_squad(p1_spec, 3, &["gengar", "charizard-mega-x", "lucario"], shiny);
+    if team.is_empty() {
+        pb.finish_and_clear();
+        eprintln!("  {}", "Could not load your 3v3 squad.".red().bold());
+        return;
+    }
+    let exclude: HashSet<String> = team.iter().map(|f| f.raw_slug.to_lowercase()).collect();
+    let mut e_team = load_enemy_squad(p2_spec, 3, &exclude, 1.0);
+    pb.finish_and_clear();
+    if e_team.is_empty() {
+        eprintln!("  {}", "Could not load opposing 3v3 squad.".red().bold());
+        return;
+    }
+
+    let p1_label = team.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join("/");
+    let p2_label = e_team.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join("/");
+    let p_slugs: Vec<String> = team.iter().map(|f| f.raw_slug.clone()).collect();
+    let mut active = 0usize;
+    let mut bag = Bag::for_pro_battle(true);
+    let mut track = bgm_override.unwrap_or(BgmTrack::Gym);
+    let mut bgm = BgmPlayer::start(track, muted);
+
+    let _guard = BattleScreenGuard::enter();
+    let mut out = io::stdout();
+    let mut gfx = ArenaGfx::new();
+    let title = format!("PRO 3v3 {} | {}v{}", if is_ranked { "RANKED" } else { "CUSTOM" }, team.len(), e_team.len());
+    let outcome = run_interactive_duel(&mut out, &mut gfx, &mut team, &mut active, &mut e_team, &title, &mut bag, TowerRelics::default(), &mut bgm, &mut track);
+    let final_muted = bgm.is_muted();
+    bgm.stop();
+
+    match outcome {
+        DuelOutcome::PlayerWon(st) | DuelOutcome::Caught(st) => {
+            play_victory_fanfare(final_muted);
+            for sl in &p_slugs { record_box_mon_battle(sl, true, st.kos); }
+            save_battle_replay("3v3", &p1_label, &p2_label, true, &st);
+            let elo = if is_ranked { Some(record_ranked_result(true, &p1_label, &p2_label, st.turns)) } else { None };
+            show_post_battle_console(&mut out, true, false, &team[active].name, &p2_label, &st, elo, Some("3v3 SQUAD VICTORY!"));
+        }
+        DuelOutcome::PlayerLost(st) => {
+            play_defeat_dirge(final_muted);
+            for sl in &p_slugs { record_box_mon_battle(sl, false, st.kos); }
+            save_battle_replay("3v3", &p1_label, &p2_label, false, &st);
+            let elo = if is_ranked { Some(record_ranked_result(false, &p1_label, &p2_label, st.turns)) } else { None };
+            show_post_battle_console(&mut out, false, false, &team[active].name, &p2_label, &st, elo, Some("3v3 SQUAD DEFEAT"));
+        }
+        DuelOutcome::Fled => {}
+    }
+    drop(_guard);
+    if is_ranked { show_streak(); }
+}
+
 pub fn run_fight_mode(p1_opt: Option<&str>, p2_opt: Option<&str>, muted: bool, shiny: bool, bgm_override: Option<BgmTrack>) {
+    if is_multi_spec(p1_opt) || is_multi_spec(p2_opt) {
+        let is_ranked = p2_opt.is_none();
+        let pb = ProgressBar::new_spinner();
+        pb.set_style(ProgressStyle::default_spinner().template("{spinner:.cyan} Loading Multi-Squad Pro Arena...").unwrap());
+        pb.enable_steady_tick(Duration::from_millis(80));
+        let mut team = load_player_squad(p1_opt, 6, &["gengar"], shiny);
+        if team.is_empty() {
+            pb.finish_and_clear();
+            eprintln!("  {}", "Could not load your battle squad.".red().bold());
+            return;
+        }
+        let exclude: HashSet<String> = team.iter().map(|f| f.raw_slug.to_lowercase()).collect();
+        let target_e = if p2_opt.is_none() { team.len() } else { 1 };
+        let mut e_team = load_enemy_squad(p2_opt, target_e, &exclude, 1.0);
+        pb.finish_and_clear();
+        if e_team.is_empty() {
+            eprintln!("  {}", "Could not load opponent battle squad.".red().bold());
+            return;
+        }
+        let p1_lbl = team.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join("/");
+        let p2_lbl = e_team.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join("/");
+        let p_slugs: Vec<String> = team.iter().map(|f| f.raw_slug.clone()).collect();
+        let mut active = 0usize;
+        let mut bag = Bag::for_pro_battle(team.len() > 1 || e_team.len() > 1);
+        let mut track = bgm_override.unwrap_or_else(|| auto_select_track(&e_team[0].types, 3, false, false));
+        let mut bgm = BgmPlayer::start(track, muted);
+
+        let _guard = BattleScreenGuard::enter();
+        let mut out = io::stdout();
+        let mut gfx = ArenaGfx::new();
+        let title = format!("PRO {}v{} | {} VS {}", team.len(), e_team.len(), team[0].name, e_team[0].name);
+        let outcome = run_interactive_duel(&mut out, &mut gfx, &mut team, &mut active, &mut e_team, &title, &mut bag, TowerRelics::default(), &mut bgm, &mut track);
+        let final_muted = bgm.is_muted();
+        bgm.stop();
+
+        match outcome {
+            DuelOutcome::PlayerWon(st) | DuelOutcome::Caught(st) => {
+                play_victory_fanfare(final_muted);
+                for sl in &p_slugs { record_box_mon_battle(sl, true, st.kos); }
+                save_battle_replay("SQUAD", &p1_lbl, &p2_lbl, true, &st);
+                let elo = if is_ranked { Some(record_ranked_result(true, &p1_lbl, &p2_lbl, st.turns)) } else { None };
+                show_post_battle_console(&mut out, true, false, &team[active].name, &p2_lbl, &st, elo, None);
+            }
+            DuelOutcome::PlayerLost(st) => {
+                play_defeat_dirge(final_muted);
+                for sl in &p_slugs { record_box_mon_battle(sl, false, st.kos); }
+                save_battle_replay("SQUAD", &p1_lbl, &p2_lbl, false, &st);
+                let elo = if is_ranked { Some(record_ranked_result(false, &p1_lbl, &p2_lbl, st.turns)) } else { None };
+                show_post_battle_console(&mut out, false, false, &team[active].name, &p2_lbl, &st, elo, None);
+            }
+            DuelOutcome::Fled => {}
+        }
+        drop(_guard);
+        if is_ranked { show_streak(); }
+        return;
+    }
+
     let is_ranked = p2_opt.is_none();
     let pick_box = |off: usize| -> String {
         let bx = load_box_names();
